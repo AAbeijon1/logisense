@@ -1,0 +1,192 @@
+# LogiSense
+
+[![Python 3.11](https://img.shields.io/badge/Python-3.11-blue.svg)](https://python.org)
+[![FastAPI](https://img.shields.io/badge/FastAPI-latest-green.svg)](https://fastapi.tiangolo.com)
+[![Redis Streams](https://img.shields.io/badge/Redis-Streams-red.svg)](https://redis.io)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-15-blue.svg)](https://postgresql.org)
+[![Docker Compose](https://img.shields.io/badge/Docker-Compose-2496ED.svg)](https://docker.com)
+[![CQRS](https://img.shields.io/badge/Pattern-CQRS-orange.svg)](https://martinfowler.com/bliki/CQRS.html)
+[![Event-Driven](https://img.shields.io/badge/Style-Event--Driven-purple.svg)](https://www.enterpriseintegrationpatterns.com/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
+
+Event-driven CQRS system for autonomous retail replenishment with real-time anomaly detection. POS transactions are ingested through a FastAPI API, published to Redis Streams, persisted to a Command database with AI-powered anomaly detection, then projected to a Query database for read-optimized consumption via Streamlit and Metabase.
+
+---
+
+## The Problem
+
+Retail replenishment systems need to detect anomalous POS transactions (unusual quantities, prices, or patterns) in real time to prevent stockouts, overstocking, and fraud. A traditional monolithic database couples read and write workloads: a heavy analytical dashboard query can lock tables and stall incoming POS writes, and fire-and-forget event publishing loses transactions when consumers are down. LogiSense separates concerns so that write throughput and read analytics never block each other, and no event is ever lost.
+
+---
+
+## Architecture
+
+```mermaid
+graph TD
+    subgraph Sources
+        POS[POS Transaction Simulator]
+    end
+    subgraph WriteSide["Write Side (Commands)"]
+        API[FastAPI Ingest API :8000]
+        RS[(Redis Streams: transactions:raw)]
+        W1[Consumer Worker: persist + AI anomaly]
+        CMD[(PostgreSQL Command DB :5434)]
+    end
+    subgraph ReadSide["Read Side (Queries)"]
+        PW[Projection Worker: watermark sync]
+        QRY[(PostgreSQL Query DB :5433)]
+    end
+    subgraph Consumption
+        ST[Streamlit Dashboard :8501]
+        MB[Metabase :3000]
+    end
+    POS -->|POST| API
+    API -->|XADD| RS
+    RS -->|XREADGROUP| W1
+    W1 -->|INSERT idempotent| CMD
+    W1 -.->|OpenRouter| LLM[AI Insight]
+    CMD -->|poll by watermark| PW
+    PW -->|UPSERT aggregates| QRY
+    QRY --> ST
+    QRY --> MB
+```
+
+### Data flow
+
+1. **POS simulator** sends a transaction via `POST /ingest` to the FastAPI ingest API.
+2. The API validates the payload and **XADD**s the event to Redis Streams (`transactions:raw`).
+3. The **Consumer Worker** reads with `XREADGROUP`, persists the command idempotently to the Command DB, runs the deterministic anomaly rule, and requests an AI insight from OpenRouter (optional, non-blocking).
+4. The **Projection Worker** polls the Command DB by watermark and upserts denormalized aggregates into the Query DB.
+5. **Streamlit** and **Metabase** read only from the Query DB for dashboards and BI.
+
+---
+
+## Key Architectural Concepts
+
+| Concept | Problem it solves | Trade-off assumed |
+|---|---|---|
+| **CQRS** | Read and write workloads have different SLAs; coupling them causes contention. | Eventual consistency between Command and Query DBs. |
+| **Redis Streams + Consumer Groups** | Durable, ordered event bus with replay and at-least-once delivery. | An extra infrastructure component to operate. |
+| **Watermarking** | Projection worker resumes after a crash without missing or duplicating events. | Polling latency (5s default) instead of push-based notifications. |
+| **Idempotency (`ON CONFLICT`)** | Reprocessing the same stream event never creates duplicate commands. | Slightly more complex insert logic; depends on a unique constraint. |
+| **Eventual Consistency** | Read models may lag behind writes by seconds. | Dashboard may show stale data for a few polling cycles. |
+| **AI in the edge (OpenRouter)** | Natural-language anomaly insights without blocking the data pipeline. | If OpenRouter is unreachable, `anomaly_insight` is `NULL` and the pipeline continues. |
+
+---
+
+## Tech Stack
+
+| Layer | Technology | Purpose |
+|---|---|---|
+| **Ingestion** | FastAPI, Pydantic | HTTP API that validates and publishes POS transactions. |
+| **Streaming** | Redis Streams + Consumer Groups | Durable event bus with replay and group-based consumption. |
+| **Persistence (Write)** | PostgreSQL 15 (`logisense_cmd`) | Command database; source of truth for domain state. |
+| **Persistence (Read)** | PostgreSQL 15 (`logisense_qry`) | Query database; denormalized aggregates for dashboards. |
+| **AI / LLM** | OpenRouter (`qwen-2.5-72b-instruct`) | Optional anomaly insights; deterministic rule is the source of truth. |
+| **Visualization** | Streamlit, Metabase | Read-only operational dashboard and BI exploration. |
+| **Orchestration** | Docker Compose (9 services) | Local development and single-node deployment. |
+
+---
+
+## Getting Started
+
+```bash
+# 1. Copy environment template
+cp .env.example .env
+# Windows: Copy-Item .env.example .env
+
+# 2. Start all services
+docker compose up -d --build
+
+# 3. Apply SQL initialization (order matters)
+#    The docker-entrypoint-initdb.d mounts handle this automatically on first start.
+#    For manual application:
+#      psql -h localhost -p 5434 -U logisense -d logisense_cmd -f scripts/init_cmd_db.sql
+#      psql -h localhost -p 5434 -U logisense -d logisense_cmd -f scripts/alter_cmd_db.sql
+#      psql -h localhost -p 5433 -U logisense -d logisense_qry -f scripts/init_qry_db.sql
+
+# 4. Run end-to-end validation
+docker compose run --rm validation
+```
+
+> **Port note:** If you have a local PostgreSQL on port 5432, set `CMD_DB_HOST_PORT=5434` in `.env` (or stop the local PG). The internal container port remains 5432.
+
+---
+
+## Project Structure
+
+```
+logisense/
+├── .dockerignore
+├── .env.example
+├── .gitignore
+├── LICENSE
+├── README.md
+├── bootstrap.ps1
+├── bootstrap.sh
+├── docker-compose.yml
+├── requirements-dev.txt
+├── docs/
+│   ├── adr/
+│   │   ├── ADR-001-cqrs.md
+│   │   ├── ADR-002-redis-streams.md
+│   │   ├── ADR-003-watermarking.md
+│   │   ├── ADR-004-idempotency.md
+│   │   └── ADR-005-deterministic-ai.md
+│   └── wiki/
+│       ├── Home.md
+│       ├── Architecture.md
+│       ├── CQRS-Pattern.md
+│       ├── Event-Streaming.md
+│       ├── Data-Resilience.md
+│       ├── AI-Integration.md
+│       ├── Operations.md
+│       └── Roadmap.md
+├── scripts/
+│   ├── Dockerfile.validation
+│   ├── alter_cmd_db.sql
+│   ├── init_cmd_db.sql
+│   ├── init_db.sql
+│   ├── init_qry_db.sql
+│   └── validate_e2e.py
+└── services/
+    ├── ingest/
+    │   ├── .dockerignore
+    │   ├── Dockerfile
+    │   ├── main.py
+    │   └── requirements.txt
+    ├── workers/
+    │   ├── .dockerignore
+    │   ├── Dockerfile
+    │   ├── main.py
+    │   └── requirements.txt
+    ├── projection/
+    │   ├── .dockerignore
+    │   ├── Dockerfile
+    │   ├── main.py
+    │   └── requirements.txt
+    └── dashboard/
+        ├── .dockerignore
+        ├── Dockerfile
+        ├── app.py
+        ├── requirements.txt
+        └── .streamlit/
+            └── config.toml
+```
+
+---
+
+## Roadmap
+
+See the [Roadmap wiki page](https://github.com/AAbeijon1/logisense/wiki/Roadmap) for the full evolution plan.
+
+- **Nivel 2**: Circuit Breaker, DLQ (Dead Letter Queue), Multi-Model LLM routing.
+- **Nivel 3**: Multi-agent orchestration, distributed workers, sharding.
+- **Nivel 4**: MLOps, observability (OpenTelemetry, distributed tracing), alerting.
+- **Nivel 5**: Frontera — multi-tenant, edge deployment, auto-scaling.
+
+---
+
+## License
+
+MIT © 2026 AAbeijon1. See [LICENSE](./LICENSE) for details.
