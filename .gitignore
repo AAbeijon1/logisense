@@ -1,0 +1,36 @@
+# --- Environment / secrets ---
+.env
+.env.local
+*.env
+
+# --- Python / bytecode ---
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+.tox/
+.coverage
+.pytest_cache/
+.mypy_cache/
+
+# --- Docker / runtime volumes ---
+.dockerignore
+volumes/
+redis_data/
+pg_cmd_data/
+pg_qry_data/
+metabase_data/
+pg_*_data/
+*.log
+
+# --- OS ---
+.DS_Store
+Thumbs.db
+
+# --- IDE ---
+.idea/
+.vscode/
+*.swp
+*.swo

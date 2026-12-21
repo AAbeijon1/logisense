@@ -1,0 +1,8 @@
+# Contexto de build del servicio `validation` (raíz del proyecto).
+.env
+**/__pycache__/
+**/*.py[cod]
+**/.venv/
+**/venv/
+**/*.log
+.git/

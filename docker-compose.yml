@@ -1,0 +1,253 @@
+name: logisense
+
+# =============================================================================
+# LogiSense - Infraestructura base (patrón CQRS)
+# Arranque: docker compose up -d --build
+# No requiere .env: todas las variables tienen valor por defecto.
+# Si existe ./logisense/.env, Docker Compose lo usa para sustituir ${VAR}.
+# =============================================================================
+
+networks:
+  logisense-net:
+    name: logisense-net
+    driver: bridge
+
+volumes:
+  redis_data:
+  pg_cmd_data:
+  pg_qry_data:
+  metabase_data:
+
+services:
+  # ---------------------------------------------------------------------------
+  # Cache / bus de eventos (Redis Streams en el futuro)
+  # ---------------------------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    container_name: logisense-redis
+    command: >
+      redis-server
+      --appendonly yes
+      --maxmemory 256mb
+      --maxmemory-policy allkeys-lru
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - logisense-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Lado COMANDO (escritura). Fuente de verdad del dominio.
+  # ---------------------------------------------------------------------------
+  postgres-cmd:
+    image: postgres:15-alpine
+    container_name: logisense-postgres-cmd
+    environment:
+      POSTGRES_USER: ${CMD_DB_USER:-logisense}
+      POSTGRES_PASSWORD: ${CMD_DB_PASSWORD:-secret}
+      POSTGRES_DB: ${CMD_DB_NAME:-logisense_cmd}
+    ports:
+      # Si hay un PostgreSQL local escuchando en 5432, definí CMD_DB_HOST_PORT
+      # en .env (ej. 5434): el puerto interno sigue siendo 5432.
+      - "${CMD_DB_HOST_PORT:-5432}:5432"
+    volumes:
+      - pg_cmd_data:/var/lib/postgresql/data
+      # Prefijos numéricos para garantizar orden en un volumen nuevo:
+      # 10 crea la tabla, 20 agrega anomaly_insight.
+      - ./scripts/init_cmd_db.sql:/docker-entrypoint-initdb.d/10_init_cmd_db.sql:ro
+      - ./scripts/alter_cmd_db.sql:/docker-entrypoint-initdb.d/20_alter_cmd_db.sql:ro
+      - ./scripts/init_db.sql:/docker-entrypoint-initdb.d/init_db.sql:ro
+    networks:
+      - logisense-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${CMD_DB_USER:-logisense} -d ${CMD_DB_NAME:-logisense_cmd}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Lado CONSULTA (lectura). Proyecciones desnormalizadas para el dashboard.
+  # ---------------------------------------------------------------------------
+  postgres-qry:
+    image: postgres:15-alpine
+    container_name: logisense-postgres-qry
+    environment:
+      POSTGRES_USER: ${QRY_DB_USER:-logisense}
+      POSTGRES_PASSWORD: ${QRY_DB_PASSWORD:-secret}
+      POSTGRES_DB: ${QRY_DB_NAME:-logisense_qry}
+    ports:
+      - "5433:5432"   # host 5433 -> contenedor 5432 (evita choque con postgres-cmd)
+    volumes:
+      - pg_qry_data:/var/lib/postgresql/data
+      - ./scripts/init_qry_db.sql:/docker-entrypoint-initdb.d/10_init_qry_db.sql:ro
+      - ./scripts/init_db.sql:/docker-entrypoint-initdb.d/init_db.sql:ro
+    networks:
+      - logisense-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${QRY_DB_USER:-logisense} -d ${QRY_DB_NAME:-logisense_qry}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # API de ingesta: recibe comandos por HTTP y los publica en Redis.
+  # ---------------------------------------------------------------------------
+  fastapi-ingest:
+    build:
+      context: ./services/ingest
+      dockerfile: Dockerfile
+    container_name: logisense-fastapi-ingest
+    environment:
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      TRANSACTIONS_STREAM: ${TRANSACTIONS_STREAM:-transactions:raw}
+      CMD_DB_URL: ${CMD_DB_URL:-postgresql://logisense:secret@postgres-cmd:5432/logisense_cmd}
+      QRY_DB_URL: ${QRY_DB_URL:-postgresql://logisense:secret@postgres-qry:5432/logisense_qry}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    ports:
+      - "8000:8000"
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres-cmd:
+        condition: service_healthy
+    networks:
+      - logisense-net
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Consumers de Redis Streams: aplican comandos y proyectan al lado lectura.
+  # (Añadido al listado base porque la carpeta services/workers existe y sin
+  #  él el lado CONSULTA nunca se alimenta. Si no lo quieres, comenta el bloque.)
+  # ---------------------------------------------------------------------------
+  workers:
+    build:
+      context: ./services/workers
+      dockerfile: Dockerfile
+    container_name: logisense-workers
+    environment:
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      CMD_DB_URL: ${CMD_DB_URL:-postgresql://logisense:secret@postgres-cmd:5432/logisense_cmd}
+      QRY_DB_URL: ${QRY_DB_URL:-postgresql://logisense:secret@postgres-qry:5432/logisense_qry}
+      TRANSACTIONS_STREAM: ${TRANSACTIONS_STREAM:-transactions:raw}
+      CONSUMER_GROUP: ${CONSUMER_GROUP:-logisense-workers}
+      CONSUMER_NAME: ${CONSUMER_NAME:-worker-1}
+      STREAM_BLOCK_MS: ${STREAM_BLOCK_MS:-5000}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      OPENROUTER_MODEL: ${OPENROUTER_MODEL:-qwen/qwen-2.5-72b-instruct}
+      OPENROUTER_BASE_URL: ${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}
+      OPENROUTER_TIMEOUT_S: ${OPENROUTER_TIMEOUT_S:-20}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres-cmd:
+        condition: service_healthy
+      postgres-qry:
+        condition: service_healthy
+    networks:
+      - logisense-net
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Projection Worker: postgres-cmd -> postgres-qry (alimenta el lado CONSULTA).
+  # ---------------------------------------------------------------------------
+  projection-worker:
+    build:
+      context: ./services/projection
+      dockerfile: Dockerfile
+    container_name: logisense-projection-worker
+    environment:
+      CMD_DB_URL: ${CMD_DB_URL:-postgresql://logisense:secret@postgres-cmd:5432/logisense_cmd}
+      QRY_DB_URL: ${QRY_DB_URL:-postgresql://logisense:secret@postgres-qry:5432/logisense_qry}
+      PROJECTION_POLL_INTERVAL_S: ${PROJECTION_POLL_INTERVAL_S:-5}
+      PROJECTION_BATCH_SIZE: ${PROJECTION_BATCH_SIZE:-100}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      postgres-cmd:
+        condition: service_healthy
+      postgres-qry:
+        condition: service_healthy
+    networks:
+      - logisense-net
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Dashboard operativo (solo lee del lado CONSULTA).
+  # ---------------------------------------------------------------------------
+  streamlit-dashboard:
+    build:
+      context: ./services/dashboard
+      dockerfile: Dockerfile
+    container_name: logisense-streamlit-dashboard
+    environment:
+      QRY_DB_URL: ${QRY_DB_URL:-postgresql://logisense:secret@postgres-qry:5432/logisense_qry}
+      API_URL: ${API_URL:-http://fastapi-ingest:8000}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    ports:
+      - "8501:8501"
+    depends_on:
+      postgres-qry:
+        condition: service_healthy
+    networks:
+      - logisense-net
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # BI. Apunta al lado CONSULTA (configurar la conexión la primera vez).
+  # ---------------------------------------------------------------------------
+  metabase:
+    image: metabase/metabase:v0.47.0
+    container_name: logisense-metabase
+    environment:
+      MB_DB_TYPE: h2
+      MB_DB_FILE: /metabase-data/metabase.db
+      MB_JETTY_PORT: "3000"
+    ports:
+      - "3000:3000"
+    volumes:
+      - metabase_data:/metabase-data
+    depends_on:
+      postgres-qry:
+        condition: service_healthy
+    networks:
+      - logisense-net
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Validación E2E del pipeline CQRS (perfil "tools": no arranca con `up`).
+  #   docker compose run --rm validation
+  # ---------------------------------------------------------------------------
+  validation:
+    profiles: ["tools"]
+    build:
+      context: .
+      dockerfile: scripts/Dockerfile.validation
+    container_name: logisense-validation
+    environment:
+      API_URL: ${API_URL:-http://fastapi-ingest:8000}
+      CMD_DB_URL: ${CMD_DB_URL:-postgresql://logisense:secret@postgres-cmd:5432/logisense_cmd}
+      QRY_DB_URL: ${QRY_DB_URL:-postgresql://logisense:secret@postgres-qry:5432/logisense_qry}
+      E2E_WAIT_SECONDS: ${E2E_WAIT_SECONDS:-6}
+    depends_on:
+      fastapi-ingest:
+        condition: service_healthy
+      postgres-cmd:
+        condition: service_healthy
+      postgres-qry:
+        condition: service_healthy
+    networks:
+      - logisense-net
+    restart: "no"

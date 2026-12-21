@@ -1,0 +1,35 @@
+-- =============================================================================
+-- LogiSense - init_db.sql
+-- Se ejecuta UNA sola vez, al inicializar el volumen de cada PostgreSQL
+-- (postgres-cmd y postgres-qry montan este mismo archivo en
+--  /docker-entrypoint-initdb.d/). Por eso debe ser idempotente y genérico.
+-- =============================================================================
+
+-- -----------------------------------------------------------------------------
+-- LADO COMANDO (logisense_cmd) - tablas previstas
+-- -----------------------------------------------------------------------------
+-- stores            : tiendas / sucursales (id, nombre, zona, lead_time_dias).
+-- products          : catálogo (sku, nombre, unidad, costo, proveedor_id).
+-- suppliers         : proveedores (id, nombre, lead_time_dias, moq).
+-- inventory_levels  : stock actual por tienda+producto (on_hand, in_transit).
+-- demand_events     : ventas/consumo agregado por día (para el forecast).
+-- replenishment_orders : órdenes de reposición (estado, cantidad, ETA).
+-- command_log       : auditoría de comandos (id, tipo, payload, estado, ts).
+-- event_outbox      : outbox transaccional hacia Redis Streams.
+--   Índices previstos: (store_id, product_id), (created_at), unique(event_id).
+
+-- -----------------------------------------------------------------------------
+-- LADO CONSULTA (logisense_qry) - proyecciones previstas
+-- -----------------------------------------------------------------------------
+-- rpt_stock_riesgo      : stock vs. demanda proyectada, días de cobertura.
+-- rpt_sugerencias       : cantidad sugerida de reposición por SKU/tienda.
+-- rpt_ordenes_estado    : órdenes por estado y antigüedad.
+-- rpt_kpi_diario        : KPIs agregados (fill rate, quiebres, rotación).
+-- dim_productos / dim_tiendas : dimensiones desnormalizadas para BI.
+--   Todas las tablas de este lado se reconstruyen desde eventos:
+--   se pueden truncar y reproyectar sin pérdida de información.
+
+-- -----------------------------------------------------------------------------
+-- NOTA: sin DDL por ahora. Las tablas se crearán con migraciones versionadas
+-- (Alembic) cuando exista la lógica de negocio.
+-- -----------------------------------------------------------------------------

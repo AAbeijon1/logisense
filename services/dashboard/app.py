@@ -1,0 +1,631 @@
+"""LogiSense - Dashboard interactivo Streamlit (CQRS).
+
+Reglas de arquitectura:
+  - LEER: SOLO postgres-qry (QRY_DB_URL). Nunca se abre conexión a postgres-cmd.
+  - ESCRIBIR: POST a la API FastAPI (FastAPI -> Redis Stream -> worker -> cmd ->
+    projection-worker -> postgres-qry).
+  - Auto-refresh: st.fragment(run_every=...) para refrescar cada tab sin
+    bloquear el resto de la aplicación.
+"""
+
+from __future__ import annotations
+
+import os
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+import pandas as pd
+import plotly.express as px
+import psycopg2
+import requests
+import streamlit as st
+from dotenv import load_dotenv
+
+load_dotenv()
+
+QRY_DB_URL = os.getenv(
+    "QRY_DB_URL", "postgresql://logisense:secret@postgres-qry:5432/logisense_qry"
+)
+API_URL = os.getenv("API_URL", "http://fastapi-ingest:8000").rstrip("/")
+
+STORE_OPTIONS = ["STORE-001", "STORE-002", "TIENDA-A", "TIENDA-B"]
+ANOMALY_QUANTITY_MIN = 3
+ANOMALY_PRICE_MIN = 50.0
+
+LIVE_SQL = """
+SELECT * FROM transactions
+ORDER BY "timestamp" DESC
+LIMIT 50
+"""
+STORES_SQL = "SELECT DISTINCT store_id FROM transactions ORDER BY store_id"
+STATS_SUMMARY_SQL = """
+SELECT * FROM store_daily_stats
+ORDER BY stats_date DESC, store_id ASC
+"""
+HOURLY_REVENUE_SQL = """
+SELECT EXTRACT(HOUR FROM "timestamp" AT TIME ZONE 'UTC')::int AS hour,
+       COALESCE(SUM(quantity * unit_price), 0)::float AS total_revenue
+FROM transactions
+GROUP BY 1
+ORDER BY 1
+"""
+ANOMALIES_SQL = """
+SELECT * FROM transactions
+ORDER BY "timestamp" DESC
+"""
+
+TABLE_COLUMNS = [
+    "timestamp",
+    "store_id",
+    "product_id",
+    "quantity",
+    "unit_price",
+    "anomaly_insight",
+]
+
+st.set_page_config(
+    page_title="LogiSense · Reabastecimiento Autónomo",
+    page_icon="🏪",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+st.markdown(
+    """
+    <style>
+        .stApp { background: linear-gradient(180deg, #f4f7fc 0%, #ffffff 280px); }
+        .block-container { padding-top: 1.4rem; padding-bottom: 2.5rem; max-width: 1500px; }
+        .ls-hero {
+            background: linear-gradient(120deg, #0b3d91 0%, #1f6feb 55%, #3b9dff 100%);
+            color: #ffffff; border-radius: 16px; padding: 22px 28px; margin-bottom: 18px;
+            box-shadow: 0 10px 28px rgba(31, 111, 235, 0.20);
+        }
+        .ls-hero h1 { color: #ffffff; font-size: 1.55rem; margin: 0 0 6px 0; font-weight: 800; }
+        .ls-hero p { color: #dbeafe; margin: 0; font-size: 0.98rem; }
+        div[data-testid="stMetric"] {
+            background: #ffffff; border: 1px solid #e3e8f0; border-radius: 14px;
+            padding: 14px 18px; box-shadow: 0 4px 16px rgba(15, 23, 42, 0.05);
+        }
+        div[data-testid="stMetricValue"] { color: #1f6feb; font-weight: 800; }
+        div[data-testid="stMetricLabel"] { color: #5b6475; font-weight: 600; }
+        .st-key-anomaly_metrics [data-testid="stMetricValue"],
+        .st-key-anomalies_metrics [data-testid="stMetric"]:first-child [data-testid="stMetricValue"] {
+            color: #d9480f;
+        }
+        .ls-counter {
+            margin-top: 14px; padding: 12px 16px; border-radius: 12px;
+            background: #eef4ff; border: 1px solid #c9ddff; color: #0b3d91;
+            font-size: 1.02rem;
+        }
+        .ls-note {
+            padding: 10px 14px; border-radius: 10px; background: #fff8e6;
+            border: 1px solid #ffe08a; color: #7a4b00; font-size: 0.9rem;
+        }
+        .stTabs [data-baseweb="tab-list"] { gap: 4px; }
+        .stTabs [data-baseweb="tab"] {
+            background: #ffffff; border: 1px solid #e3e8f0;
+            border-radius: 10px 10px 0 0; padding: 8px 8px;
+            font-weight: 600; font-size: 0.84rem; white-space: nowrap;
+        }
+        [data-testid="stStatusWidget"] { display: none; }
+        .stTabs [aria-selected="true"] {
+            background: #eef4ff; color: #1f6feb; border-color: #b9d2ff;
+        }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+
+# -----------------------------------------------------------------------------
+# Acceso a datos / salud
+# -----------------------------------------------------------------------------
+def query_df(sql: str, params: tuple[Any, ...] = ()) -> pd.DataFrame:
+    """Lee SIEMPRE de postgres-qry (Query DB)."""
+    conn = psycopg2.connect(QRY_DB_URL, connect_timeout=3)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+            columns = [desc[0] for desc in cur.description]
+        return pd.DataFrame(rows, columns=columns)
+    finally:
+        conn.close()
+
+
+def api_health() -> tuple[bool, str]:
+    try:
+        resp = requests.get(f"{API_URL}/health", timeout=2)
+        return resp.ok, f"HTTP {resp.status_code}"
+    except requests.RequestException as exc:
+        return False, type(exc).__name__
+
+
+def qry_health() -> bool:
+    try:
+        query_df("SELECT 1")
+        return True
+    except Exception:
+        return False
+
+
+def clean_db_error(exc: Exception) -> None:
+    st.error("⚠️ Base de datos no disponible.")
+    st.caption(f"Detalle: {type(exc).__name__}: {exc}")
+
+
+def anomaly_mask(df: pd.DataFrame) -> pd.Series:
+    """Anomalía = insight de IA presente O regla determinística del backend."""
+    quantity = pd.to_numeric(df["quantity"], errors="coerce")
+    unit_price = pd.to_numeric(df["unit_price"], errors="coerce")
+    return (
+        df["anomaly_insight"].notna()
+        | (quantity >= ANOMALY_QUANTITY_MIN)
+        | (unit_price > ANOMALY_PRICE_MIN)
+    )
+
+
+def display_anomaly_table(df: pd.DataFrame, flags: pd.Series) -> None:
+    view = df[TABLE_COLUMNS].copy()
+    view["timestamp"] = (
+        pd.to_datetime(view["timestamp"], utc=True).dt.strftime("%Y-%m-%d %H:%M:%S UTC")
+    )
+    view["quantity"] = pd.to_numeric(view["quantity"], errors="coerce")
+    view["unit_price"] = pd.to_numeric(view["unit_price"], errors="coerce")
+    view["anomaly_insight"] = view["anomaly_insight"].fillna("— (sin insight IA)")
+
+    row_flags = flags.reindex(view.index).fillna(False)
+
+    def _row_style(row: pd.Series) -> list[str]:
+        if bool(row_flags.loc[row.name]):
+            return ["background-color: #fff3cd; color: #7a3e00; font-weight: 600;"] * len(row)
+        return [""] * len(row)
+
+    styled = (
+        view.style.apply(_row_style, axis=1)
+        .format({"unit_price": "${:,.2f}", "quantity": "{:,.0f}"})
+    )
+    st.dataframe(styled, use_container_width=True, hide_index=True)
+
+
+# -----------------------------------------------------------------------------
+# Sidebar
+# -----------------------------------------------------------------------------
+with st.sidebar:
+    st.markdown("## 🏪 LogiSense")
+    st.caption("Sistema de Reabastecimiento Autónomo · CQRS")
+    st.divider()
+
+    @st.fragment(run_every=5)
+    def sidebar_status() -> None:
+        api_ok, api_detail = api_health()
+        db_ok = qry_health()
+        st.markdown("**Estado del sistema**")
+        if api_ok and db_ok:
+            st.success("✅ Sistema Operativo")
+        elif not api_ok and not db_ok:
+            st.error("⚠️ API y Query DB no disponibles")
+        elif not api_ok:
+            st.warning("⚠️ API no disponible")
+        else:
+            st.warning("⚠️ Query DB no disponible")
+        st.caption(f"API FastAPI: {api_detail}")
+        st.caption(f"Query DB: {'conectada' if db_ok else 'sin conexión'}")
+
+    sidebar_status()
+
+    st.divider()
+    st.markdown("**Conexiones**")
+    st.caption(f"API: `{API_URL}`")
+    st.caption("Query DB: postgres-qry (puerto 5433)")
+    st.caption("Read models: `store_daily_stats` · `transactions`")
+    st.caption("CQRS: solo lectura de la Query DB; nunca toca `postgres-cmd`.")
+    st.caption("🔄 Auto-refresh: 3 s (vivo) · 5 s (analítica/anomalías)")
+
+
+# -----------------------------------------------------------------------------
+# Cabecera + tabs
+# -----------------------------------------------------------------------------
+st.markdown(
+    """
+    <div class="ls-hero">
+        <h1>🏪 LogiSense - Sistema de Reabastecimiento Autónomo</h1>
+        <p>Ingesta en tiempo real · proyecciones CQRS · detección y análisis de anomalías con IA</p>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
+
+if "created_count" not in st.session_state:
+    st.session_state.created_count = 0
+if "last_tx_feedback" not in st.session_state:
+    st.session_state.last_tx_feedback = None
+
+tab_create, tab_live, tab_analytics, tab_anomalies = st.tabs(
+    ["Crear Transacción", "Transacciones en Vivo", "Dashboard Analítico", "Análisis de Anomalías"]
+)
+
+
+# -----------------------------------------------------------------------------
+# TAB 1 - Crear Transacción (escribe en API; nunca en PostgreSQL directo)
+# -----------------------------------------------------------------------------
+with tab_create:
+    st.subheader("➕ Crear Transacción")
+    st.caption(
+        "La transacción viaja por FastAPI → Redis Stream → worker → postgres-cmd → "
+        "projection-worker → postgres-qry. Aparecerá en las demás tabs en pocos segundos."
+    )
+
+    api_ok, _ = api_health()
+    if not api_ok:
+        st.warning(
+            "⚠️ API no disponible. Verifica que el servicio fastapi-ingest esté corriendo."
+        )
+
+    with st.form("create_transaction_form", border=True):
+        col_a, col_b = st.columns(2)
+        store_id = col_a.selectbox("store_id", STORE_OPTIONS, key="create_store_id")
+        product_id = col_b.text_input(
+            "product_id",
+            value="PROD-001",
+            max_chars=64,
+            placeholder="PROD-001",
+            key="create_product_id",
+        )
+
+        col_c, col_d = st.columns(2)
+        quantity = col_c.number_input(
+            "quantity",
+            min_value=1,
+            step=1,
+            value=1,
+            key="create_quantity",
+            help="Cantidad vendida/consumida (entero ≥ 1).",
+        )
+        unit_price = col_d.number_input(
+            "unit_price",
+            min_value=0.01,
+            step=0.01,
+            value=10.00,
+            format="%.2f",
+            key="create_unit_price",
+            help="Precio unitario (≥ 0.01).",
+        )
+
+        submitted = st.form_submit_button(
+            "Enviar Transacción",
+            type="primary",
+            disabled=not api_ok,
+            use_container_width=True,
+        )
+
+    if submitted:
+        if not product_id.strip():
+            st.session_state.last_tx_feedback = {
+                "type": "error",
+                "message": "❌ El product_id es obligatorio.",
+            }
+        else:
+            tx_id = str(uuid.uuid4())
+            payload = {
+                "transaction_id": tx_id,
+                "store_id": store_id,
+                "product_id": product_id.strip(),
+                "quantity": int(quantity),
+                "unit_price": float(unit_price),
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+            try:
+                resp = requests.post(
+                    f"{API_URL}/api/v1/transactions", json=payload, timeout=20
+                )
+            except requests.RequestException as exc:
+                st.session_state.last_tx_feedback = {
+                    "type": "error",
+                    "message": (
+                        "⚠️ API no disponible. Verifica que el servicio "
+                        f"fastapi-ingest esté corriendo. ({type(exc).__name__})"
+                    ),
+                }
+            else:
+                if resp.status_code == 202:
+                    data = resp.json()
+                    stream_id = data.get("stream_id", "—")
+                    st.session_state.created_count += 1
+                    st.session_state.last_tx_feedback = {
+                        "type": "success",
+                        "message": f"✅ Transacción creada correctamente. stream_id: `{stream_id}`",
+                        "detail": (
+                            f"transaction_id: {tx_id} · {store_id} / {product_id.strip()} · "
+                            f"qty={int(quantity)} · unit_price=${float(unit_price):,.2f}"
+                        ),
+                    }
+                else:
+                    detail = resp.text[:300]
+                    try:
+                        detail = str(resp.json())[:300]
+                    except ValueError:
+                        pass
+                    st.session_state.last_tx_feedback = {
+                        "type": "error",
+                        "message": f"❌ Error de la API (HTTP {resp.status_code}): {detail}",
+                    }
+
+    feedback = st.session_state.last_tx_feedback
+    if feedback:
+        if feedback["type"] == "success":
+            st.success(feedback["message"])
+            if feedback.get("detail"):
+                st.caption(feedback["detail"])
+        else:
+            st.error(feedback["message"])
+
+    st.markdown(
+        f'<div class="ls-counter">Transacciones creadas en esta sesión: '
+        f"<b>{st.session_state.created_count}</b></div>",
+        unsafe_allow_html=True,
+    )
+
+
+# -----------------------------------------------------------------------------
+# TAB 2 - Transacciones en Vivo (auto-refresh 3 s)
+# -----------------------------------------------------------------------------
+@st.fragment(run_every=3)
+def render_live_tab() -> None:
+    now = datetime.now(timezone.utc).strftime("%H:%M:%S")
+    st.markdown(
+        f"<div class='ls-note'>🔄 Tabla actualizada automáticamente cada 3 s · "
+        f"Última actualización: {now} UTC</div>",
+        unsafe_allow_html=True,
+    )
+    st.write("")
+
+    try:
+        df = query_df(LIVE_SQL)
+        stores_df = query_df(STORES_SQL)
+    except Exception as exc:
+        clean_db_error(exc)
+        return
+
+    if df.empty:
+        st.info("No hay datos disponibles. Creá una transacción desde la primera tab.")
+        return
+
+    store_options = ["Todas"] + sorted(
+        set(stores_df["store_id"].dropna().astype(str).tolist())
+        | set(df["store_id"].dropna().astype(str).tolist())
+    )
+    col_filter_1, col_filter_2, col_info = st.columns([1.2, 1.1, 1.7])
+    selected_store = col_filter_1.selectbox(
+        "Filtrar por tienda", store_options, key="live_store_filter"
+    )
+    only_anomalies = col_filter_2.checkbox(
+        "Mostrar solo anomalías", key="live_only_anomalies"
+    )
+    col_info.markdown(
+        "<div style='padding-top: 1.9rem; color: #5b6475;'>Las anomalías se resaltan en ámbar.</div>",
+        unsafe_allow_html=True,
+    )
+
+    flags = anomaly_mask(df)
+    filtered = df.copy()
+    if selected_store != "Todas":
+        filtered = filtered[filtered["store_id"] == selected_store]
+        flags = flags.loc[filtered.index]
+    if only_anomalies:
+        flags = flags.loc[filtered.index]
+        filtered = filtered[flags].copy()
+        flags = flags.loc[filtered.index]
+
+    if filtered.empty:
+        st.info("No hay datos disponibles con los filtros seleccionados.")
+        return
+
+    st.caption(
+        f"Mostrando {len(filtered)} de las últimas {len(df)} transacciones · "
+        f"{int(flags.sum())} anomalía(s) · ordenadas por timestamp DESC"
+    )
+    display_anomaly_table(filtered, flags)
+
+
+with tab_live:
+    render_live_tab()
+
+
+# -----------------------------------------------------------------------------
+# TAB 3 - Dashboard Analítico (auto-refresh 5 s)
+# -----------------------------------------------------------------------------
+@st.fragment(run_every=5)
+def render_analytics_tab() -> None:
+    now = datetime.now(timezone.utc).strftime("%H:%M:%S")
+    try:
+        stats = query_df(STATS_SUMMARY_SQL)
+        hourly = query_df(HOURLY_REVENUE_SQL)
+    except Exception as exc:
+        clean_db_error(exc)
+        return
+
+    today = datetime.now(timezone.utc).date()
+    if stats.empty:
+        today_stats = stats
+    else:
+        today_stats = stats[stats["stats_date"] == today]
+
+    total_tx_today = int(today_stats["total_transactions"].sum()) if not today_stats.empty else 0
+    revenue_today = float(today_stats["total_revenue"].sum()) if not today_stats.empty else 0.0
+    anomalies_today = int(today_stats["anomaly_count"].sum()) if not today_stats.empty else 0
+
+    with st.container(key="anomaly_metrics"):
+        col_m1, col_m2, col_m3 = st.columns(3)
+        col_m1.metric("Total de Transacciones (hoy)", f"{total_tx_today:,}")
+        col_m2.metric("Ingresos Totales (hoy)", f"$ {revenue_today:,.2f}")
+        col_m3.metric("Anomalías Detectadas (hoy)", f"{anomalies_today:,}")
+
+    st.markdown(
+        f"<div class='ls-note' style='margin-top: 10px;'>🔄 Auto-refresh cada 5 s · "
+        f"Última actualización: {now} UTC · Métricas de hoy = {today.isoformat()} (UTC)</div>",
+        unsafe_allow_html=True,
+    )
+    st.write("")
+
+    if stats.empty:
+        st.info("No hay datos disponibles.")
+        return
+
+    col_bar, col_line = st.columns(2)
+
+    with col_bar:
+        by_store = (
+            stats.groupby("store_id", as_index=False)["total_transactions"]
+            .sum()
+            .sort_values("total_transactions", ascending=False)
+        )
+        fig_bar = px.bar(
+            by_store,
+            x="store_id",
+            y="total_transactions",
+            text="total_transactions",
+            title="Transacciones por Tienda",
+            color_discrete_sequence=["#1f6feb"],
+        )
+        fig_bar.update_traces(textposition="outside", cliponaxis=False)
+        fig_bar.update_layout(
+            plot_bgcolor="white",
+            paper_bgcolor="white",
+            margin=dict(l=10, r=10, t=55, b=10),
+            yaxis_title="Transacciones",
+            xaxis_title="Tienda",
+            showlegend=False,
+            yaxis=dict(gridcolor="#eef1f6"),
+        )
+        st.plotly_chart(fig_bar, use_container_width=True)
+
+    with col_line:
+        if hourly.empty:
+            st.info("No hay datos disponibles para Ingresos por Hora.")
+        else:
+            full_hours = pd.DataFrame({"hour": range(24)}).merge(
+                hourly, on="hour", how="left"
+            )
+            full_hours["total_revenue"] = (
+                full_hours["total_revenue"].fillna(0.0).astype(float)
+            )
+            full_hours["hora"] = full_hours["hour"].map(lambda h: f"{int(h):02d}:00")
+            fig_line = px.line(
+                full_hours,
+                x="hora",
+                y="total_revenue",
+                markers=True,
+                title="Ingresos por Hora",
+                color_discrete_sequence=["#1f6feb"],
+            )
+            fig_line.update_layout(
+                plot_bgcolor="white",
+                paper_bgcolor="white",
+                margin=dict(l=10, r=10, t=55, b=10),
+                xaxis_title="Hora del día (UTC)",
+                yaxis_title="Ingresos ($)",
+                showlegend=False,
+                yaxis=dict(gridcolor="#eef1f6", tickprefix="$"),
+            )
+            st.plotly_chart(fig_line, use_container_width=True)
+
+    st.subheader("Resumen diario por tienda")
+    st.dataframe(
+        stats,
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "total_revenue": st.column_config.NumberColumn(
+                "total_revenue", format="$ %.2f"
+            ),
+            "last_updated": st.column_config.DatetimeColumn(
+                "last_updated", format="YYYY-MM-DD HH:mm:ss"
+            ),
+        },
+    )
+
+
+with tab_analytics:
+    render_analytics_tab()
+
+
+# -----------------------------------------------------------------------------
+# TAB 4 - Análisis de Anomalías (auto-refresh 5 s)
+# -----------------------------------------------------------------------------
+@st.fragment(run_every=5)
+def render_anomalies_tab() -> None:
+    now = datetime.now(timezone.utc).strftime("%H:%M:%S")
+    try:
+        df = query_df(ANOMALIES_SQL)
+    except Exception as exc:
+        clean_db_error(exc)
+        return
+
+    if df.empty:
+        st.info("No hay datos disponibles.")
+        return
+
+    flags = anomaly_mask(df)
+    anomalies = df[flags].copy()
+    anomaly_flags = flags.loc[anomalies.index]
+
+    total_transactions = len(df)
+    total_anomalies = len(anomalies)
+    anomaly_pct = (total_anomalies / total_transactions * 100.0) if total_transactions else 0.0
+    top_store = (
+        str(anomalies["store_id"].value_counts().idxmax())
+        if total_anomalies
+        else "—"
+    )
+
+    with st.container(key="anomalies_metrics"):
+        col_a, col_b, col_c = st.columns(3)
+        col_a.metric("Total de Anomalías Detectadas", f"{total_anomalies:,}")
+        col_b.metric("Porcentaje de Transacciones Anómalas", f"{anomaly_pct:.1f}%")
+        col_c.metric("Tienda con Más Anomalías", top_store)
+
+    st.markdown(
+        f"<div class='ls-note' style='margin-top: 10px;'>🔄 Auto-refresh cada 5 s · "
+        f"Última actualización: {now} UTC · Anomalía = regla (quantity ≥ 3 o "
+        f"unit_price &gt; 50) o insight de IA presente</div>",
+        unsafe_allow_html=True,
+    )
+    st.write("")
+
+    if anomalies.empty:
+        st.info("No hay anomalías detectadas.")
+        return
+
+    st.subheader("Transacciones anómalas")
+    display_anomaly_table(anomalies, anomaly_flags)
+
+    st.write("")
+    by_store = (
+        anomalies.groupby("store_id")
+        .size()
+        .reset_index(name="anomalias")
+        .sort_values("anomalias", ascending=False)
+    )
+    _, col_pie, _ = st.columns([1, 1.4, 1])
+    with col_pie:
+        fig_pie = px.pie(
+            by_store,
+            names="store_id",
+            values="anomalias",
+            title="Distribución de Anomalías por Tienda",
+            color_discrete_sequence=["#d9480f", "#f08c00", "#ffa94d", "#c92a2a", "#e8590c"],
+            hole=0.42,
+        )
+        fig_pie.update_traces(textinfo="label+percent")
+        fig_pie.update_layout(
+            paper_bgcolor="white",
+            margin=dict(l=10, r=10, t=60, b=10),
+            legend_title_text="Tienda",
+        )
+        st.plotly_chart(fig_pie, use_container_width=True)
+
+
+with tab_anomalies:
+    render_anomalies_tab()
