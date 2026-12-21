@@ -53,6 +53,14 @@ graph TD
 
 ### Data flow
 
+## Architecture Diagram
+
+![Arquitectura LogiSense](Arquitectura_LogiSense_-_Slide_1.png)
+
+![Arquitectura y Stack Tecnológico](Arquitectura_y_stack_tecnológico.png)
+
+
+
 1. **POS simulator** sends a transaction via `POST /ingest` to the FastAPI ingest API.
 2. The API validates the payload and **XADD**s the event to Redis Streams (`transactions:raw`).
 3. The **Consumer Worker** reads with `XREADGROUP`, persists the command idempotently to the Command DB, runs the deterministic anomaly rule, and requests an AI insight from OpenRouter (optional, non-blocking).
