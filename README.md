@@ -9,6 +9,7 @@
 [![Event-Driven](https://img.shields.io/badge/Style-Event--Driven-purple.svg)](https://www.enterpriseintegrationpatterns.com/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 [![Nivel 2: Resiliency](https://img.shields.io/badge/Nivel-2%3A%20Resiliency-blue.svg)](https://github.com/AAbeijon1/logisense/releases/tag/v2.0.0)
+[![Nivel 3: Multi-Agent](https://img.shields.io/badge/Nivel-3%3A%20Multi--Agent-green.svg)](https://github.com/AAbeijon1/logisense/releases/tag/v3.0.0)
 
 Event-driven CQRS system for autonomous retail replenishment with real-time anomaly detection. POS transactions are ingested through a FastAPI API, published to Redis Streams, persisted to a Command database with AI-powered anomaly detection, then projected to a Query database for read-optimized consumption via Streamlit and Metabase.
 
@@ -139,6 +140,55 @@ Tres secciones:
 
 
 ---
+
+---
+
+## Nivel 3 — Multi-agente, DLQ, Auto-remediación y Observabilidad de Operaciones
+
+`v3.0.0` transforma el pipeline CQRS en una arquitectura multi-agente con enrutamiento dinámico, dead letter queue y auto-remediación autónoma.
+
+### Servicios de Agente (Nivel 3)
+
+| Servicio | Responsabilidad | Stream Entrada | Stream Salida |
+|---|---|---|---|
+| **agent-router** | Valida esquema, decide local (Ollama) vs cloud (OpenRouter) vía CB | `transactions:raw` | `transactions:enrichment` |
+| **agent-analyst** | Ejecuta LLM (Ollama local u OpenRouter cloud), aplica CB de IA | `transactions:enrichment` | `transactions:action` |
+| **agent-action** | Persiste idempotentemente en Command DB (`ON CONFLICT`) | `transactions:action` | (PostgreSQL) |
+| **agent-remediator** | Repara mensajes envenenados de la DLQ con fallback heurístico | `transactions:dlq` | `transactions:raw` / `transactions:dlq-final` |
+
+### Circuit Breaker dedicado a IA (`cb:state:openrouter`)
+
+El enrutador de IA tiene su propio Circuit Breaker con estados CLOSED/OPEN/HALF_OPEN almacenados en Redis. Cuando OpenRouter falla, el CB se abre y las transacciones complejas se desvían automáticamente a Ollama local. Fast-fail inmediato sin llamada de red.
+
+### Dead Letter Queue (DLQ) y Auto-remediación
+
+Los mensajes que fallan 3 veces se aíslan en `transactions:dlq`. El `agent-remediator` intenta repararlos usando OpenRouter con un prompt de reparación. Si tiene éxito, reinyecta en `transactions:raw` con `x-remediated=true`. Si agota los intentos (2), publica en `transactions:dlq-final` para alerta humana.
+
+### Métricas y Heartbeats (Observabilidad de Operaciones)
+
+Cada agente publica métricas atómicas en Redis:
+- `metrics:routing:cloud` / `metrics:routing:local` — tráfico por destino
+- `metrics:remediation:success` / `metrics:remediation:failed` — auto-remediación
+- `agent:heartbeat:router|analyst|action|remediator` — salud del agente (TTL 30s)
+
+El dashboard Streamlit muestra una pestaña "📊 Operaciones Nivel 3" con 4 paneles: estado de agentes, enrutamiento dinámico, auto-remediación y salud de colas.
+
+### Tests E2E Nivel 3 (4 tests, todos ✅)
+
+| Test | Qué verifica |
+|---|---|
+| `test_e2e_level3.py` | Routing dinámico: local (Ollama) vs cloud (OpenRouter), CB se abre tras fallos |
+| `test_e2e_level3_step2.py` | DLQ: reintentos, poison pill aislado en DLQ |
+| `test_e2e_level3_step3.py` | Self-healing: remediator cura mensajes envenenados |
+| `test_dashboard_level3.py` | Dashboard: métricas, heartbeats, DLQ, remediación |
+
+### Roadmap actualizado
+
+- **Nivel 1** ✅ — CQRS base publicado (`v1.0.0`)
+- **Nivel 2** ✅ — Circuit Breaker + Observabilidad + Resiliencia (`v2.0.0`)
+- **Nivel 3** ✅ — Multi-agent dynamic routing + DLQ + Self-healing + Observabilidad (`v3.0.0`)
+- **Nivel 4** 🔮 — MLOps, observabilidad (OpenTelemetry, tracing), alerting
+- **Nivel 5** 🔮 — Multi-tenant, edge deployment, auto-scaling
 
 ## Tech Stack
 
