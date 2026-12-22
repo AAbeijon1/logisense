@@ -136,7 +136,10 @@ services:
     build:
       context: ./services/workers
       dockerfile: Dockerfile
-    container_name: logisense-workers
+    # container_name se omite a propósito: con replicas > 1 Docker asigna
+    # nombres únicos automáticamente (logisense-workers-1, -2, -3, ...).
+    deploy:
+      replicas: 3
     environment:
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       CMD_DB_URL: ${CMD_DB_URL:-postgresql://logisense:secret@postgres-cmd:5432/logisense_cmd}
@@ -149,6 +152,10 @@ services:
       OPENROUTER_MODEL: ${OPENROUTER_MODEL:-qwen/qwen-2.5-72b-instruct}
       OPENROUTER_BASE_URL: ${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}
       OPENROUTER_TIMEOUT_S: ${OPENROUTER_TIMEOUT_S:-20}
+      CB_FAILURE_THRESHOLD: ${CB_FAILURE_THRESHOLD:-5}
+      CB_RECOVERY_TIMEOUT: ${CB_RECOVERY_TIMEOUT:-15}
+      CB_TIMEOUT_SECONDS: ${CB_TIMEOUT_SECONDS:-3}
+      WORKER_ID: ${WORKER_ID:-worker-1}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     depends_on:
       redis:

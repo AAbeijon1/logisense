@@ -22,6 +22,7 @@ import logging
 import math
 import os
 import signal
+import socket
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -31,6 +32,8 @@ from dotenv import load_dotenv
 from openai import AsyncOpenAI
 from redis.asyncio import Redis
 from redis.exceptions import RedisError, ResponseError
+
+from circuit_breaker import CircuitBreaker, CircuitBreakerError
 
 load_dotenv()
 
@@ -43,6 +46,19 @@ OPENROUTER_API_KEY = (os.getenv("OPENROUTER_API_KEY") or "").strip()
 OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "qwen/qwen-2.5-72b-instruct")
 OPENROUTER_BASE_URL = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
 OPENROUTER_TIMEOUT_S = float(os.getenv("OPENROUTER_TIMEOUT_S", "20"))
+
+# --- Circuit Breaker (dependencia OpenRouter) --------------------------------
+CB_FAILURE_THRESHOLD = int(os.getenv("CB_FAILURE_THRESHOLD", "5"))
+CB_RECOVERY_TIMEOUT = float(os.getenv("CB_RECOVERY_TIMEOUT", "15"))
+CB_TIMEOUT_SECONDS = float(os.getenv("CB_TIMEOUT_SECONDS", "3"))
+
+# Texto de degradacion elegante cuando el circuito esta OPEN o la llamada falla.
+FALLBACK_INSIGHT = (
+    "ALERTA: Cantidad >= 3 o Precio > 50. [IA No Disponible - Modo Degradado]"
+)
+
+# Identificador del worker (para publicar estado compartido en Redis).
+WORKER_ID = os.getenv("WORKER_ID", socket.gethostname())
 
 STREAM = os.getenv("TRANSACTIONS_STREAM", "transactions:raw")
 GROUP = os.getenv("CONSUMER_GROUP", "logisense-workers")
@@ -152,14 +168,24 @@ def sanitize_insight(raw: str | None) -> str | None:
 # -----------------------------------------------------------------------------
 # IA (OpenRouter vía API compatible con OpenAI)
 # -----------------------------------------------------------------------------
-async def generate_insight(ai: AsyncOpenAI | None, tx: dict[str, Any]) -> str | None:
-    """Devuelve el insight o None. NUNCA lanza: un fallo de IA no bloquea el dato."""
-    if ai is None:
+async def generate_insight(
+    ai: AsyncOpenAI | None, cb: CircuitBreaker | None, tx: dict[str, Any]
+) -> str | None:
+    """Devuelve el insight real o el texto de fallback degradado. NUNCA lanza.
+
+    - Sin API key: insight NULL (no hay circuito, no se hacen llamadas).
+    - Circuito OPEN: fast-fail sin tocar la red, devuelve FALLBACK_INSIGHT.
+    - Circuito CLOSED / HALF_OPEN: llama a OpenRouter a traves del circuit breaker.
+      Exito -> insight real. Fallo -> conta fallo (puede abrir el circuito) y
+      devuelve FALLBACK_INSIGHT (degradacion elegante, nunca NULL por IA).
+    """
+    if ai is None or cb is None:
         log.warning(
             "OPENROUTER_API_KEY vacía: tx=%s se guarda sin insight", tx["transaction_id"]
         )
         return None
-    try:
+
+    async def _call_openrouter() -> str:
         completion = await ai.chat.completions.create(
             model=OPENROUTER_MODEL,
             messages=[
@@ -181,21 +207,36 @@ async def generate_insight(ai: AsyncOpenAI | None, tx: dict[str, Any]) -> str | 
         if insight is None:
             log.warning("OpenRouter devolvió respuesta vacía para tx=%s", tx["transaction_id"])
         return insight
-    except Exception as exc:  # la IA jamás debe tumbar la persistencia
+
+    try:
+        insight = await cb.call(_call_openrouter)
+        return insight
+    except CircuitBreakerError:
+        # Fast-fail: circuito estaba OPEN o se abrio justo antes de la llamada.
         log.warning(
-            "OpenRouter falló para tx=%s (%s): %s -> insight NULL",
+            "Circuito OPEN (fast-fail): tx=%s usa fallback",
+            tx["transaction_id"],
+        )
+        return FALLBACK_INSIGHT
+    except Exception as exc:
+        # Fallo de red/HTTP/timeout: el circuito ya registro el fallo internamente.
+        log.warning(
+            "OpenRouter falló para tx=%s (%s: %s) -> fallback",
             tx["transaction_id"],
             type(exc).__name__,
             exc,
         )
-        return None
+        return FALLBACK_INSIGHT
 
 
 # -----------------------------------------------------------------------------
 # Persistencia de un mensaje
 # -----------------------------------------------------------------------------
 async def process_message(
-    pool: asyncpg.Pool, ai: AsyncOpenAI | None, fields: dict[str, str]
+    pool: asyncpg.Pool,
+    ai: AsyncOpenAI | None,
+    cb: CircuitBreaker | None,
+    fields: dict[str, str],
 ) -> bool:
     """Procesa un evento. Devuelve True si se puede hacer XACK.
 
@@ -258,9 +299,9 @@ async def process_message(
             tx["unit_price"],
             OPENROUTER_MODEL,
         )
-        insight = await generate_insight(ai, tx)
+        insight = await generate_insight(ai, cb, tx)
         if insight is None:
-            return True  # dato guardado con anomaly_insight NULL
+            return True  # dato guardado con anomaly_insight NULL (sin API key)
 
         await conn.execute(UPDATE_INSIGHT_SQL, insight, row_id)
         log.info("tx=%s insight guardado: %r", tx["transaction_id"], insight)
@@ -295,12 +336,13 @@ async def _handle(
     redis: Redis,
     pool: asyncpg.Pool,
     ai: AsyncOpenAI | None,
+    cb: CircuitBreaker | None,
     msg_id: str,
     fields: dict[str, str],
 ) -> bool:
     """Procesa + XACK. Devuelve True si el mensaje quedó acknowledged."""
     try:
-        should_ack = await process_message(pool, ai, fields)
+        should_ack = await process_message(pool, ai, cb, fields)
     except Exception as exc:
         log.error(
             "Fallo de BD procesando %s (%s: %s) -> SIN XACK, queda pendiente",
@@ -322,7 +364,9 @@ async def _handle(
         return False
 
 
-async def replay_pending(redis: Redis, pool: asyncpg.Pool, ai: AsyncOpenAI | None) -> None:
+async def replay_pending(
+    redis: Redis, pool: asyncpg.Pool, ai: AsyncOpenAI | None, cb: CircuitBreaker | None
+) -> None:
     """Reintenta los mensajes pendientes (PEL) de ESTE consumidor.
 
     XREADGROUP con ID '0' devuelve las entradas ya entregadas y no acked.
@@ -334,13 +378,17 @@ async def replay_pending(redis: Redis, pool: asyncpg.Pool, ai: AsyncOpenAI | Non
         if not messages:
             return
         for msg_id, fields in messages:
-            ok = await _handle(redis, pool, ai, msg_id, fields)
+            ok = await _handle(redis, pool, ai, cb, msg_id, fields)
             if not ok:
                 return
 
 
 async def consume_forever(
-    redis: Redis, pool: asyncpg.Pool, ai: AsyncOpenAI | None, stop: asyncio.Event
+    redis: Redis,
+    pool: asyncpg.Pool,
+    ai: AsyncOpenAI | None,
+    cb: CircuitBreaker | None,
+    stop: asyncio.Event,
 ) -> None:
     while not stop.is_set():
         try:
@@ -356,14 +404,14 @@ async def consume_forever(
         if not messages:
             # Sin eventos nuevos: aprovechar para reintentar pendientes propios.
             try:
-                await replay_pending(redis, pool, ai)
+                await replay_pending(redis, pool, ai, cb)
             except (RedisError, OSError) as exc:
                 log.error("Redis no disponible reintentando pendientes: %s", exc)
                 await asyncio.sleep(2)
             continue
 
         for msg_id, fields in messages:
-            await _handle(redis, pool, ai, msg_id, fields)
+            await _handle(redis, pool, ai, cb, msg_id, fields)
 
 
 # -----------------------------------------------------------------------------
@@ -423,13 +471,27 @@ async def main() -> None:
     redis = await connect_redis()
     pool = await connect_db()
     ai = build_ai_client()
+    cb = CircuitBreaker(
+        failure_threshold=CB_FAILURE_THRESHOLD,
+        recovery_timeout=CB_RECOVERY_TIMEOUT,
+        timeout_seconds=CB_TIMEOUT_SECONDS,
+        worker_id=WORKER_ID,
+        redis=redis,
+    )
+    log.info(
+        "Circuit Breaker: umbral=%d recuperacion=%.0fs timeout=%.1fs worker_id=%s",
+        CB_FAILURE_THRESHOLD,
+        CB_RECOVERY_TIMEOUT,
+        CB_TIMEOUT_SECONDS,
+        WORKER_ID,
+    )
     try:
         await ensure_group(redis)
         try:
-            await replay_pending(redis, pool, ai)
+            await replay_pending(redis, pool, ai, cb)
         except (RedisError, OSError) as exc:
             log.error("No se pudieron reintentar pendientes al inicio: %s", exc)
-        await consume_forever(redis, pool, ai, stop)
+        await consume_forever(redis, pool, ai, cb, stop)
     finally:
         await redis.aclose()
         await pool.close()

@@ -10,6 +10,14 @@ WORKDIR /app
 COPY requirements-dev.txt ./
 RUN pip install --no-cache-dir -r requirements-dev.txt
 
+# Codigo del worker para importar CircuitBreaker y lanzar el worker de prueba.
+COPY services/workers/circuit_breaker.py ./services/workers/circuit_breaker.py
+COPY services/workers/main.py ./services/workers/main.py
+
+COPY scripts/test_observability_e2e.py ./scripts/test_observability_e2e.py
+COPY scripts/test_circuit_breaker_e2e.py ./scripts/test_circuit_breaker_e2e.py
+COPY scripts/test_distributed_cb_e2e.py ./scripts/test_distributed_cb_e2e.py
+COPY scripts/test_frontend_observability_e2e.py ./scripts/test_frontend_observability_e2e.py
 COPY scripts/validate_e2e.py ./scripts/validate_e2e.py
 
-CMD ["python", "-u", "scripts/validate_e2e.py"]
+CMD ["python", "-u", "scripts/test_frontend_observability_e2e.py"]

@@ -1,3 +1,7 @@
 # Dependencias del script de validación E2E (se ejecuta con docker compose run).
 requests~=2.32
 psycopg2-binary~=2.9.9
+redis~=5.0
+openai~=1.40
+asyncpg~=0.29.0
+python-dotenv~=1.0
