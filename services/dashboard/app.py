@@ -338,9 +338,175 @@ with st.sidebar:
     st.caption("CQRS: solo lectura de la Query DB; nunca toca `postgres-cmd`.")
     st.caption("🔄 Auto-refresh: 3 s (vivo) · 5 s (analítica/anomalías)")
 
+    st.divider()
+    st.markdown("**🔄 Utilidades**")
+    if st.button("Resetear Métricas Nivel 3", use_container_width=True, key="reset_metrics_btn"):
+        try:
+            r = redis.Redis.from_url(REDIS_URL, decode_responses=True, socket_connect_timeout=2)
+            keys = r.keys("metrics:*") + r.keys("agent:heartbeat:*")
+            if keys:
+                r.delete(*keys)
+            r.close()
+            st.success("✅ Métricas reseteadas")
+        except Exception as exc:
+            st.error(f"❌ Error reseteando métricas: {exc}")
+
 
 # -----------------------------------------------------------------------------
-# Cabecera + tabs
+# Lectura de métricas del Nivel 3 (multi-agente, enrutamiento, DLQ, remediación)
+# -----------------------------------------------------------------------------
+@st.cache_data(ttl=5)
+def read_heartbeat(agent_name: str) -> bool:
+    """Devuelve True si el agente ha publicado heartbeat recientemente (TTL 30s)."""
+    try:
+        client = redis.Redis.from_url(REDIS_URL, decode_responses=True, socket_connect_timeout=2)
+        try:
+            return client.get(f"agent:heartbeat:{agent_name}") is not None
+        finally:
+            client.close()
+    except Exception:
+        return False
+
+
+@st.cache_data(ttl=5)
+def read_routing_metrics() -> tuple[int, int]:
+    """Lee contadores de enrutamiento desde Redis."""
+    try:
+        client = redis.Redis.from_url(REDIS_URL, decode_responses=True, socket_connect_timeout=2)
+        try:
+            cloud = int(client.get("metrics:routing:cloud") or 0)
+            local = int(client.get("metrics:routing:local") or 0)
+            return cloud, local
+        finally:
+            client.close()
+    except Exception:
+        return 0, 0
+
+
+@st.cache_data(ttl=5)
+def read_remediation_metrics() -> tuple[int, int]:
+    """Lee contadores de auto-remediación desde Redis."""
+    try:
+        client = redis.Redis.from_url(REDIS_URL, decode_responses=True, socket_connect_timeout=2)
+        try:
+            success = int(client.get("metrics:remediation:success") or 0)
+            failed = int(client.get("metrics:remediation:failed") or 0)
+            return success, failed
+        finally:
+            client.close()
+    except Exception:
+        return 0, 0
+
+
+@st.cache_data(ttl=5)
+def read_dlq_lengths() -> tuple[int, int]:
+    """Lee longitudes de los streams DLQ y DLQ-Final."""
+    try:
+        client = redis.Redis.from_url(REDIS_URL, decode_responses=True, socket_connect_timeout=2)
+        try:
+            dlq = client.xlen("transactions:dlq")
+            dlq_final = client.xlen("transactions:dlq-final")
+            return dlq, dlq_final
+        finally:
+            client.close()
+    except Exception:
+        return 0, 0
+
+
+# -----------------------------------------------------------------------------
+# TAB 6 - Operaciones Nivel 3 (multi-agente, enrutamiento, DLQ, remediación)
+# -----------------------------------------------------------------------------
+@st.fragment(run_every=5)
+def render_level3_tab() -> None:
+    now = datetime.now(timezone.utc).strftime("%H:%M:%S")
+    st.markdown(
+        f"<div class='ls-note'>🔄 Panel actualizado cada 5 s · Última lectura: {now} UTC</div>",
+        unsafe_allow_html=True,
+    )
+    st.write("")
+
+    st.subheader("📊 Operaciones Nivel 3 — Multi-Agente con Auto-Remediación")
+
+    # -------------------------------------------------------------------------
+    # Panel 1 — Estado de Agentes (4 columnas)
+    # -------------------------------------------------------------------------
+    st.markdown("### 1️⃣ Estado de Agentes")
+    agents = [
+        ("router", "Router"),
+        ("analyst", "Analista"),
+        ("action", "Acción"),
+        ("remediator", "Remediador"),
+    ]
+    cols = st.columns(4)
+    for col, (key, name) in zip(cols, agents):
+        alive = read_heartbeat(key)
+        if alive:
+            col.success(f"🟢 {name}")
+        else:
+            col.error(f"🔴 {name}")
+
+    # -------------------------------------------------------------------------
+    # Panel 2 — Enrutamiento Dinámico (2 columnas)
+    # -------------------------------------------------------------------------
+    st.markdown("### 2️⃣ Enrutamiento Dinámico")
+    cloud, local = read_routing_metrics()
+    total_routes = cloud + local
+    pct_cloud = (cloud / total_routes * 100.0) if total_routes else 0.0
+    pct_local = (local / total_routes * 100.0) if total_routes else 0.0
+
+    col_r1, col_r2 = st.columns(2)
+    col_r1.metric("Cloud (DeepSeek Flash)", f"{cloud:,}", help="Transacciones enrutadas a OpenRouter")
+    col_r2.metric("Local (Ollama)", f"{local:,}", help="Transacciones enrutadas a Ollama (fallback CB OPEN)")
+    col_r1.progress(int(pct_cloud), text=f"Cloud: {pct_cloud:.1f}%")
+    col_r2.progress(int(pct_local), text=f"Local: {pct_local:.1f}%")
+
+    # -------------------------------------------------------------------------
+    # Panel 3 — Auto-Remediación (3 columnas)
+    # -------------------------------------------------------------------------
+    st.markdown("### 3️⃣ Auto-Remediación (Self-Healing)")
+    rem_success, rem_failed = read_remediation_metrics()
+    rem_total = rem_success + rem_failed
+    rem_rate = (rem_success / rem_total * 100.0) if rem_total else 0.0
+
+    col_heal_1, col_heal_2, col_heal_3 = st.columns(3)
+    col_heal_1.metric("Curados (éxito)", f"{rem_success:,}")
+    col_heal_2.metric("Irrecuperables", f"{rem_failed:,}")
+    delta_color = "normal" if rem_rate >= 50 else "inverse"
+    col_heal_3.metric(
+        "Tasa de Éxito",
+        f"{rem_rate:.1f}%",
+        delta=f"{rem_rate:.1f}%",
+        delta_color=delta_color,
+        help="Porcentaje de payloads de la DLQ reparados correctamente",
+    )
+
+    # -------------------------------------------------------------------------
+    # Panel 4 — Salud de Colas (3 columnas)
+    # -------------------------------------------------------------------------
+    st.markdown("### 4️⃣ Salud de Colas (DLQ)")
+    dlq_len, dlq_final_len = read_dlq_lengths()
+    health = read_circuit_breaker_health()
+    cb_state = health.get("state", "UNKNOWN") if health else "UNKNOWN"
+    cb_icon = "🟢" if cb_state == "CLOSED" else ("🟡" if cb_state == "HALF_OPEN" else ("🔴" if cb_state == "OPEN" else "⚪"))
+
+    col_q1, col_q2, col_q3 = st.columns(3)
+    col_q1.metric("En Cuarentena (DLQ)", f"{dlq_len:,}", help="Mensajes en transactions:dlq pendientes de remediación")
+    col_q2.metric("Requieren Humano (DLQ-Final)", f"{dlq_final_len:,}", help="Mensajes en transactions:dlq-final tras agotar reintentos")
+    col_q3.metric(
+        "Circuit Breaker",
+        f"{cb_icon} {cb_state}",
+        help="Estado del circuito de OpenRouter",
+    )
+
+    st.divider()
+    st.caption(
+        "Las métricas se publican desde los agentes en Redis (claves `metrics:*` y `agent:heartbeat:*`) "
+        "con operaciones atómicas `INCR` y `SET ... EX 30`. El dashboard las lee cada 5 segundos."
+    )
+
+
+# -----------------------------------------------------------------------------
+# Cabecera + tabs (actualizada con la nueva tab)
 # -----------------------------------------------------------------------------
 st.markdown(
     """
@@ -357,13 +523,14 @@ if "created_count" not in st.session_state:
 if "last_tx_feedback" not in st.session_state:
     st.session_state.last_tx_feedback = None
 
-tab_create, tab_live, tab_analytics, tab_anomalies, tab_resilience = st.tabs(
+tab_create, tab_live, tab_analytics, tab_anomalies, tab_resilience, tab_level3 = st.tabs(
     [
         "Crear Transacción",
         "Transacciones en Vivo",
         "Dashboard Analítico",
         "Análisis de Anomalías",
         "🛡️ Centro de Resiliencia",
+        "📊 Operaciones Nivel 3",
     ]
 )
 
@@ -911,3 +1078,6 @@ def render_resilience_tab() -> None:
 
 with tab_resilience:
     render_resilience_tab()
+
+with tab_level3:
+    render_level3_tab()
