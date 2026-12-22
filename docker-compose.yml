@@ -17,10 +17,11 @@ volumes:
   pg_cmd_data:
   pg_qry_data:
   metabase_data:
+  ollama_data:
 
 services:
   # ---------------------------------------------------------------------------
-  # Cache / bus de eventos (Redis Streams en el futuro)
+  # Cache / bus de eventos (Redis Streams)
   # ---------------------------------------------------------------------------
   redis:
     image: redis:7-alpine
@@ -42,6 +43,24 @@ services:
       timeout: 3s
       retries: 5
       start_period: 5s
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Ollama: modelo de lenguaje local (llama3:8b) para el enrutamiento "local".
+  # Los agentes se comunican con ollama:11434.
+  # ---------------------------------------------------------------------------
+  ollama:
+    image: ollama/ollama:latest
+    container_name: logisense-ollama
+    environment:
+      OLLAMA_MODELS: ${OLLAMA_MODELS:-llama3:8b}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3:8b}
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    networks:
+      - logisense-net
     restart: unless-stopped
 
   # ---------------------------------------------------------------------------
@@ -128,41 +147,128 @@ services:
     restart: unless-stopped
 
   # ---------------------------------------------------------------------------
-  # Consumers de Redis Streams: aplican comandos y proyectan al lado lectura.
-  # (Añadido al listado base porque la carpeta services/workers existe y sin
-  #  él el lado CONSULTA nunca se alimenta. Si no lo quieres, comenta el bloque.)
+  # Nivel 3, Paso 1: Multi-agente desacoplado con enrutamiento dinámico.
+  #
+  # Flujo de eventos:
+  #   agent-router:   transactions:raw   -> transactions:enrichment  (decide local/cloud vía CB)
+  #   agent-analyst:  transactions:enrichment -> transactions:action  (Ollama vs OpenRouter + CB)
+  #   agent-action:   transactions:action -> postgres-cmd (ON CONFLICT, idempotente)
+  #
+  # Cada agente es un servicio independiente con su propio consumer group.
   # ---------------------------------------------------------------------------
-  workers:
+  agent-router:
     build:
-      context: ./services/workers
+      context: ./services/agent-router
       dockerfile: Dockerfile
-    # container_name se omite a propósito: con replicas > 1 Docker asigna
-    # nombres únicos automáticamente (logisense-workers-1, -2, -3, ...).
-    deploy:
-      replicas: 3
+    container_name: logisense-agent-router
+    environment:
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      TRANSACTIONS_STREAM: ${TRANSACTIONS_STREAM:-transactions:raw}
+      ENRICHMENT_STREAM: ${ENRICHMENT_STREAM:-transactions:enrichment}
+      ROUTER_CONSUMER_GROUP: ${ROUTER_CONSUMER_GROUP:-router-group}
+      ROUTER_CONSUMER_NAME: ${ROUTER_CONSUMER_NAME:-agent-router-1}
+      STREAM_BLOCK_MS: ${STREAM_BLOCK_MS:-5000}
+      CB_STATE_KEY: ${CB_STATE_KEY:-cb:state:openrouter}
+      CB_FAILURES_KEY: ${CB_FAILURES_KEY:-cb:failures}
+      CB_FAILURE_THRESHOLD: ${CB_FAILURE_THRESHOLD:-5}
+      CB_RECOVERY_TIMEOUT: ${CB_RECOVERY_TIMEOUT:-15}
+      COMPLEX_QUANTITY_MIN: ${COMPLEX_QUANTITY_MIN:-3}
+      COMPLEX_PRICE_MIN: ${COMPLEX_PRICE_MIN:-50.0}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - logisense-net
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Nivel 3, Paso 3: Auto-Remediación Agéntica (Self-Healing Pipeline).
+  #
+  # agent-remediator: consume transactions:dlq, intenta reparar payloads
+  # malformados usando OpenRouter (deepseek-v4.1-flash). Si tiene éxito,
+  # reinyecta en transactions:raw con x-remediated=true. Si agota los
+  # intentos, publica en transactions:dlq-final para alerta humana.
+  # ---------------------------------------------------------------------------
+  agent-remediator:
+    build:
+      context: ./services/agent-remediator
+      dockerfile: Dockerfile
+    container_name: logisense-agent-remediator
+    environment:
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      DLQ_STREAM: ${DLQ_STREAM:-transactions:dlq}
+      TRANSACTIONS_STREAM: ${TRANSACTIONS_STREAM:-transactions:raw}
+      DLQ_FINAL_STREAM: ${DLQ_FINAL_STREAM:-transactions:dlq-final}
+      REMEDIATOR_CONSUMER_GROUP: ${REMEDIATOR_CONSUMER_GROUP:-remediator-group}
+      REMEDIATOR_CONSUMER_NAME: ${REMEDIATOR_CONSUMER_NAME:-agent-remediator-1}
+      STREAM_BLOCK_MS: ${STREAM_BLOCK_MS:-5000}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      OPENROUTER_MODEL: ${OPENROUTER_MODEL:-deepseek/deepseek-v4.1-flash-1214}
+      OPENROUTER_BASE_URL: ${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}
+      OPENROUTER_TIMEOUT_S: ${OPENROUTER_TIMEOUT_S:-10}
+      REMEDIATION_MAX_ATTEMPTS: ${REMEDIATION_MAX_ATTEMPTS:-2}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - logisense-net
+    restart: unless-stopped
+
+  agent-analyst:
+    build:
+      context: ./services/agent-analyst
+      dockerfile: Dockerfile
+    container_name: logisense-agent-analyst
+    environment:
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      ENRICHMENT_STREAM: ${ENRICHMENT_STREAM:-transactions:enrichment}
+      ACTION_STREAM: ${ACTION_STREAM:-transactions:action}
+      ANALYST_CONSUMER_GROUP: ${ANALYST_CONSUMER_GROUP:-analyst-group}
+      ANALYST_CONSUMER_NAME: ${ANALYST_CONSUMER_NAME:-agent-analyst-1}
+      STREAM_BLOCK_MS: ${STREAM_BLOCK_MS:-5000}
+      OLLAMA_URL: ${OLLAMA_URL:-http://ollama:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3:8b}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      OPENROUTER_MODEL: ${OPENROUTER_MODEL:-deepseek/deepseek-v4.1-flash-1214}
+      OPENROUTER_BASE_URL: ${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}
+      OPENROUTER_TIMEOUT_S: ${OPENROUTER_TIMEOUT_S:-10}
+      CB_STATE_KEY: ${CB_STATE_KEY:-cb:state:openrouter}
+      CB_FAILURES_KEY: ${CB_FAILURES_KEY:-cb:failures}
+      CB_FAILURE_THRESHOLD: ${CB_FAILURE_THRESHOLD:-5}
+      CB_RECOVERY_TIMEOUT: ${CB_RECOVERY_TIMEOUT:-15}
+      DLQ_STREAM: ${DLQ_STREAM:-transactions:dlq}
+      DLQ_MAX_RETRIES: ${DLQ_MAX_RETRIES:-3}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      redis:
+        condition: service_healthy
+      ollama:
+        condition: service_started
+    networks:
+      - logisense-net
+    restart: unless-stopped
+
+  agent-action:
+    build:
+      context: ./services/agent-action
+      dockerfile: Dockerfile
+    container_name: logisense-agent-action
     environment:
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       CMD_DB_URL: ${CMD_DB_URL:-postgresql://logisense:secret@postgres-cmd:5432/logisense_cmd}
-      QRY_DB_URL: ${QRY_DB_URL:-postgresql://logisense:secret@postgres-qry:5432/logisense_qry}
-      TRANSACTIONS_STREAM: ${TRANSACTIONS_STREAM:-transactions:raw}
-      CONSUMER_GROUP: ${CONSUMER_GROUP:-logisense-workers}
-      CONSUMER_NAME: ${CONSUMER_NAME:-worker-1}
+      ACTION_STREAM: ${ACTION_STREAM:-transactions:action}
+      DLQ_STREAM: ${DLQ_STREAM:-transactions:dlq}
+      DLQ_MAX_RETRIES: ${DLQ_MAX_RETRIES:-3}
+      ACTION_CONSUMER_GROUP: ${ACTION_CONSUMER_GROUP:-action-group}
+      ACTION_CONSUMER_NAME: ${ACTION_CONSUMER_NAME:-agent-action-1}
       STREAM_BLOCK_MS: ${STREAM_BLOCK_MS:-5000}
-      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
-      OPENROUTER_MODEL: ${OPENROUTER_MODEL:-qwen/qwen-2.5-72b-instruct}
-      OPENROUTER_BASE_URL: ${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}
-      OPENROUTER_TIMEOUT_S: ${OPENROUTER_TIMEOUT_S:-20}
-      CB_FAILURE_THRESHOLD: ${CB_FAILURE_THRESHOLD:-5}
-      CB_RECOVERY_TIMEOUT: ${CB_RECOVERY_TIMEOUT:-15}
-      CB_TIMEOUT_SECONDS: ${CB_TIMEOUT_SECONDS:-3}
-      WORKER_ID: ${WORKER_ID:-worker-1}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     depends_on:
       redis:
         condition: service_healthy
       postgres-cmd:
-        condition: service_healthy
-      postgres-qry:
         condition: service_healthy
     networks:
       - logisense-net
@@ -170,6 +276,7 @@ services:
 
   # ---------------------------------------------------------------------------
   # Projection Worker: postgres-cmd -> postgres-qry (alimenta el lado CONSULTA).
+  # Conservado sin cambios: polling de watermarking intacto.
   # ---------------------------------------------------------------------------
   projection-worker:
     build:
@@ -234,7 +341,7 @@ services:
     restart: unless-stopped
 
   # ---------------------------------------------------------------------------
-  # Validación E2E del pipeline CQRS (perfil "tools": no arranca con `up`).
+  # Validación E2E del pipeline multi-agente (perfil "tools": no arranca con `up`).
   #   docker compose run --rm validation
   # ---------------------------------------------------------------------------
   validation:
@@ -244,12 +351,19 @@ services:
       dockerfile: scripts/Dockerfile.validation
     container_name: logisense-validation
     environment:
-      API_URL: ${API_URL:-http://fastapi-ingest:8000}
       CMD_DB_URL: ${CMD_DB_URL:-postgresql://logisense:secret@postgres-cmd:5432/logisense_cmd}
       QRY_DB_URL: ${QRY_DB_URL:-postgresql://logisense:secret@postgres-qry:5432/logisense_qry}
-      E2E_WAIT_SECONDS: ${E2E_WAIT_SECONDS:-6}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      OLLAMA_URL: ${OLLAMA_URL:-http://ollama:11434}
+      CB_FAILURE_THRESHOLD: ${CB_FAILURE_THRESHOLD:-5}
+      CB_RECOVERY_TIMEOUT: ${CB_RECOVERY_TIMEOUT:-15}
+      DLQ_STREAM: ${DLQ_STREAM:-transactions:dlq}
+      DLQ_MAX_RETRIES: ${DLQ_MAX_RETRIES:-3}
+      DLQ_FINAL_STREAM: ${DLQ_FINAL_STREAM:-transactions:dlq-final}
+      REMEDIATION_MAX_ATTEMPTS: ${REMEDIATION_MAX_ATTEMPTS:-2}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
     depends_on:
-      fastapi-ingest:
+      redis:
         condition: service_healthy
       postgres-cmd:
         condition: service_healthy
