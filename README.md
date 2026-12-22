@@ -120,6 +120,14 @@ Tres secciones:
 | `test_distributed_cb_e2e.py` | 3 workers, thundering herd, 1 ganador SET NX |
 | `test_frontend_observability_e2e.py` | Degradación y recuperación desde el dashboard |
 
+
+
+### Diagramas de arquitectura (Nivel 2)
+
+![Arquitectura y Stack de Software](Arquitectura_y_Stack_de_Software.png)
+
+![LogiSense Blueprint Arquitectónico](LogiSense_Blueprint_Arquitectónico_-_Slide_1.png)
+
 ### Roadmap actualizado
 
 - **Nivel 1** ✅ — CQRS base publicado (`v1.0.0`)
