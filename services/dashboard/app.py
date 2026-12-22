@@ -10,6 +10,7 @@ Reglas de arquitectura:
 
 from __future__ import annotations
 
+import json
 import os
 import uuid
 from datetime import datetime, timezone
@@ -18,6 +19,7 @@ from typing import Any
 import pandas as pd
 import plotly.express as px
 import psycopg2
+import redis
 import requests
 import streamlit as st
 from dotenv import load_dotenv
@@ -28,6 +30,8 @@ QRY_DB_URL = os.getenv(
     "QRY_DB_URL", "postgresql://logisense:secret@postgres-qry:5432/logisense_qry"
 )
 API_URL = os.getenv("API_URL", "http://fastapi-ingest:8000").rstrip("/")
+REDIS_URL = os.getenv("REDIS_URL", "redis://redis:6379/0")
+CB_HEALTH_KEY = "logisense:health:circuit_breaker"
 
 STORE_OPTIONS = ["STORE-001", "STORE-002", "TIENDA-A", "TIENDA-B"]
 ANOMALY_QUANTITY_MIN = 3
@@ -112,6 +116,35 @@ st.markdown(
         .stTabs [aria-selected="true"] {
             background: #eef4ff; color: #1f6feb; border-color: #b9d2ff;
         }
+        .ls-health-badge {
+            display: inline-flex; align-items: center; gap: 10px;
+            padding: 16px 22px; border-radius: 14px; font-weight: 700;
+            font-size: 1.15rem; border: 2px solid; margin: 12px 0;
+        }
+        .ls-health-closed {
+            background: #e7f7ec; border-color: #2ecc71; color: #1e8449;
+        }
+        .ls-health-half {
+            background: #fdf3e0; border-color: #f1c40f; color: #b7950b;
+        }
+        .ls-health-open {
+            background: #fdedec; border-color: #e74c3c; color: #c0392b;
+        }
+        .ls-health-unknown {
+            background: #ececec; border-color: #95a5a6; color: #566573;
+        }
+        .ls-health-detail {
+            margin-top: 8px; font-size: 0.95rem; color: #34495e;
+        }
+        .ls-health-meta {
+            display: flex; gap: 24px; margin-top: 10px;
+        }
+        .ls-health-meta div {
+            background: #f8f9fa; border: 1px solid #e3e8f0;
+            border-radius: 10px; padding: 10px 14px; flex: 1;
+        }
+        .ls-health-meta strong { display: block; color: #1f6feb; font-size: 0.9rem; }
+        .ls-health-meta span { color: #5b6475; }
     </style>
     """,
     unsafe_allow_html=True,
@@ -153,6 +186,88 @@ def qry_health() -> bool:
 def clean_db_error(exc: Exception) -> None:
     st.error("⚠️ Base de datos no disponible.")
     st.caption(f"Detalle: {type(exc).__name__}: {exc}")
+
+
+@st.cache_data(ttl=3)
+def read_circuit_breaker_health() -> dict[str, Any] | None:
+    """Lee el estado del Circuit Breaker desde Redis (solo lectura, TTL 3 s)."""
+    try:
+        client = redis.Redis.from_url(REDIS_URL, decode_responses=True, socket_connect_timeout=2)
+        try:
+            raw = client.get(CB_HEALTH_KEY)
+            if raw is None:
+                return None
+            return json.loads(raw)
+        finally:
+            client.close()
+    except Exception:
+        return None
+
+
+@st.cache_data(ttl=3)
+def read_cb_failures() -> int:
+    """Lee el contador de fallos consecutivos desde Redis (cb:failures)."""
+    try:
+        client = redis.Redis.from_url(REDIS_URL, decode_responses=True, socket_connect_timeout=2)
+        try:
+            raw = client.get("cb:failures")
+            return int(raw) if raw else 0
+        finally:
+            client.close()
+    except Exception:
+        return 0
+
+
+def count_degraded_transactions() -> int:
+    """Cuenta transacciones procesadas en modo degradado (últimos 5 min).
+
+    Consulta postgres-cmd directamente porque ahí vive el anomaly_insight
+    original antes de que el projection worker lo replique a postgres-qry.
+    """
+    try:
+        conn = psycopg2.connect(CMD_DB_URL, connect_timeout=3)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT COUNT(*) FROM transactions
+                    WHERE anomaly_insight ILIKE %s
+                      AND processed_at >= NOW() - INTERVAL '5 minutes'
+                    """,
+                    ("%[IA No Disponible - Modo Degradado]%",),
+                )
+                row = cur.fetchone()
+                return int(row[0]) if row else 0
+        finally:
+            conn.close()
+    except Exception:
+        return 0
+
+
+def fetch_recent_degraded(limit: int = 3) -> list[dict[str, Any]]:
+    """Obtiene las últimas transacciones con insight de fallback (modo degradado)."""
+    try:
+        conn = psycopg2.connect(CMD_DB_URL, connect_timeout=3)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT transaction_id, store_id, product_id, quantity,
+                           unit_price, processed_at, anomaly_insight
+                    FROM transactions
+                    WHERE anomaly_insight ILIKE %s
+                    ORDER BY processed_at DESC
+                    LIMIT %s
+                    """,
+                    ("%[IA No Disponible - Modo Degradado]%", limit),
+                )
+                rows = cur.fetchall()
+                columns = [desc[0] for desc in cur.description]
+                return [dict(zip(columns, row)) for row in rows]
+        finally:
+            conn.close()
+    except Exception:
+        return []
 
 
 def anomaly_mask(df: pd.DataFrame) -> pd.Series:
@@ -242,8 +357,14 @@ if "created_count" not in st.session_state:
 if "last_tx_feedback" not in st.session_state:
     st.session_state.last_tx_feedback = None
 
-tab_create, tab_live, tab_analytics, tab_anomalies = st.tabs(
-    ["Crear Transacción", "Transacciones en Vivo", "Dashboard Analítico", "Análisis de Anomalías"]
+tab_create, tab_live, tab_analytics, tab_anomalies, tab_resilience = st.tabs(
+    [
+        "Crear Transacción",
+        "Transacciones en Vivo",
+        "Dashboard Analítico",
+        "Análisis de Anomalías",
+        "🛡️ Centro de Resiliencia",
+    ]
 )
 
 
@@ -629,3 +750,164 @@ def render_anomalies_tab() -> None:
 
 with tab_anomalies:
     render_anomalies_tab()
+
+
+# -----------------------------------------------------------------------------
+# TAB 5 - Centro de Resiliencia (visibilidad en tiempo real del Circuit Breaker)
+# -----------------------------------------------------------------------------
+@st.fragment(run_every=3)
+def render_resilience_tab() -> None:
+    now = datetime.now(timezone.utc).strftime("%H:%M:%S")
+    st.markdown(
+        f"<div class='ls-note'>🔄 Centro de Resiliencia actualizado cada 3 s · "
+        f"Última lectura: {now} UTC</div>",
+        unsafe_allow_html=True,
+    )
+    st.write("")
+
+    health = read_circuit_breaker_health()
+    failures = read_cb_failures()
+    degraded_count = count_degraded_transactions()
+    recent_degraded = fetch_recent_degraded(3)
+
+    # ------------------------------------------------------------------
+    # Indicador de Estado Global (badge grande)
+    # ------------------------------------------------------------------
+    if health is None:
+        state = "UNKNOWN"
+        last_transition = "—"
+        worker_id = "—"
+    else:
+        state = health.get("state", "UNKNOWN")
+        last_transition = health.get("last_transition_at", "—")
+        worker_id = health.get("worker_id", "—")
+
+    st.subheader("🛡️ Centro de Resiliencia — Circuit Breaker Distribuido")
+
+    if state == "CLOSED":
+        badge_class = "ls-health-closed"
+        icon = "🟢"
+        title_txt = "OPERATIVO (CLOSED)"
+        desc = "IA enriqueciendo transacciones normalmente."
+    elif state == "HALF_OPEN":
+        badge_class = "ls-health-half"
+        icon = "🟡"
+        title_txt = "PROBANDO RECUPERACIÓN (HALF_OPEN)"
+        desc = "Un worker está validando la conexión con IA."
+    elif state == "OPEN":
+        badge_class = "ls-health-open"
+        icon = "🔴"
+        title_txt = "MODO DEGRADADO (OPEN)"
+        desc = (
+            f"IA no disponible. Fallback heurístico activo. "
+            f"Fallos consecutivos: {failures}"
+        )
+    else:
+        badge_class = "ls-health-unknown"
+        icon = "⚪"
+        title_txt = "Estado desconocido"
+        desc = "No se pudo determinar el estado del circuito."
+
+    st.markdown(
+        f"""
+        <div class="ls-health-badge {badge_class}">
+            {icon} <strong>{title_txt}</strong>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    st.caption(desc)
+
+    # ------------------------------------------------------------------
+    # Meta cards
+    # ------------------------------------------------------------------
+    st.markdown("<div class='ls-health-meta'>", unsafe_allow_html=True)
+    col1, col2, col3, col4 = st.columns(4)
+    col1.markdown(
+        f"<div><strong>Estado CB</strong><span>{state}</span></div>",
+        unsafe_allow_html=True,
+    )
+    col2.markdown(
+        f"<div><strong>Fallos CB</strong><span>{failures}</span></div>",
+        unsafe_allow_html=True,
+    )
+    col3.markdown(
+        f"<div><strong>Transacc. Degradadas</strong><span>{degraded_count}</span></div>",
+        unsafe_allow_html=True,
+    )
+    col4.markdown(
+        f"<div><strong>Worker</strong><span>{worker_id}</span></div>",
+        unsafe_allow_html=True,
+    )
+    st.markdown("</div>", unsafe_allow_html=True)
+
+    st.markdown(
+        f"<div class='ls-health-detail'>"
+        f"<strong>Última transición:</strong> {last_transition} UTC</div>",
+        unsafe_allow_html=True,
+    )
+
+    # ------------------------------------------------------------------
+    # Evidencia de función: transacciones en modo degradado
+    # ------------------------------------------------------------------
+    st.divider()
+    st.subheader("📊 Evidencia de Función — Fallback en Acción")
+
+    col_evid_1, col_evid_2 = st.columns([1.2, 1])
+    with col_evid_1:
+        st.metric(
+            "Transacciones en Modo Degradado (últimos 5 min)",
+            f"{degraded_count}",
+            help="Transacciones con anomaly_insight de fallback heurístico",
+        )
+    with col_evid_2:
+        if degraded_count > 0:
+            st.error("⚠️ Sistema operando con fallback heurístico")
+        else:
+            st.success("✅ Sin transacciones en modo degradado")
+
+    if recent_degraded:
+        st.markdown("**Últimas transacciones procesadas con fallback:**")
+        for tx in recent_degraded:
+            tx_id_short = str(tx["transaction_id"])[:8]
+            ts = tx["processed_at"]
+            if hasattr(ts, "strftime"):
+                ts_str = ts.strftime("%H:%M:%S")
+            else:
+                ts_str = str(ts)[:19]
+            st.caption(
+                f"`{tx_id_short}` · {tx['store_id']} / {tx['product_id']} · "
+                f"qty={tx['quantity']} · ${tx['unit_price']} · {ts_str} UTC"
+            )
+    else:
+        st.info("No hay transacciones en modo degradado en los últimos 5 minutos.")
+
+    # ------------------------------------------------------------------
+    # Visualización del clúster
+    # ------------------------------------------------------------------
+    st.divider()
+    st.subheader("🏗️ Clúster de Workers")
+    col_clu_1, col_clu_2 = st.columns([2, 1])
+    with col_clu_1:
+        st.info(
+            "Clúster de Workers: **3 réplicas activas** compartiendo este estado de "
+            "Circuit Breaker a través de Redis. Todas las réplicas leen el mismo "
+            "estado atómico (`cb:state`, `cb:failures`), evitando el Thundering Herd "
+            "cuando el servicio de IA se recupera."
+        )
+    with col_clu_2:
+        st.metric("Réplicas del Worker", "3")
+
+    # Nota explicativa
+    st.divider()
+    st.caption(
+        "El estado se publica en Redis (clave `logisense:health:circuit_breaker`) "
+        "por cada worker del clúster cada vez que el Circuit Breaker cambia de "
+        "estado (CLOSED ↔ OPEN ↔ HALF_OPEN). Esta tab lo lee cada 3 segundos. "
+        "Las transacciones en modo degradado se consultan directamente de "
+        "postgres-cmd (lado COMANDO del CQRS)."
+    )
+
+
+with tab_resilience:
+    render_resilience_tab()
