@@ -172,6 +172,14 @@ El dashboard Streamlit muestra una pestaña "📊 Operaciones Nivel 3" con 4 pan
 
 ---
 
+
+
+### Diagramas de arquitectura (Nivel 3)
+
+![Arquitectura y Stack Tecnológico Principal v3](Arquitectura_y_stack_tecnológico_principalv3.png)
+
+![Blueprint Arquitectónico LogiSense v3](Blueprint_Arquitectónico_LogiSense_-_Slide_1v3.png)
+
 ## Roadmap actualizado
 
 - **Nivel 1** ✅ — CQRS base publicado (`v1.0.0`)
