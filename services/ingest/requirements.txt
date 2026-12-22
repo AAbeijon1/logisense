@@ -3,3 +3,11 @@ uvicorn[standard]~=0.30.0
 pydantic~=2.7
 redis[hiredis]~=5.0
 python-dotenv~=1.0
+# Nivel 4, Paso 1 - OpenTelemetry trazabilidad distribuida
+opentelemetry-api~=1.30.0
+opentelemetry-sdk~=1.30.0
+opentelemetry-exporter-otlp~=1.30.0
+opentelemetry-instrumentation-fastapi>=0.45b0,<1.0
+opentelemetry-instrumentation-redis>=0.45b0,<1.0
+# Logging estructurado JSON
+structlog~=24.4.0

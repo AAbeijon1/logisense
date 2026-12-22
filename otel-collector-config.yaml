@@ -1,0 +1,30 @@
+# Configuración del OpenTelemetry Collector (Nivel 4, Paso 1 + Paso 2).
+# Paso 1: recibe trazas OTLP (gRPC) en 4317 y las exporta a Jaeger mediante OTLP
+#         (Jaeger all-in-one expone receptor OTLP en su puerto 4317).
+# Paso 2: recibe métricas OTLP (gRPC) en 4317 y las expone en el puerto 9464
+#         para que Prometheus haga scrape.
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+
+exporters:
+  # Exporta trazas a Jaeger (OTLP).
+  otlp/jaeger:
+    endpoint: jaeger:4317
+    tls:
+      insecure: true
+
+  # Expone métricas en formato Prometheus en el puerto 9464.
+  prometheus:
+    endpoint: "0.0.0.0:9464"
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [otlp/jaeger]
+    metrics:
+      receivers: [otlp]
+      exporters: [prometheus]

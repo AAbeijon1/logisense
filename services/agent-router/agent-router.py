@@ -1,36 +1,48 @@
-"""LogiSense - Agent Router (Nivel 3, Paso 2).
+"""LogiSense - Agent Router (Nivel 3, Paso 2 + Nivel 4, Paso 1).
 
 Flujo de un mensaje:
   1. XREADGROUP GROUP router-group <consumer> COUNT 1 BLOCK N
      STREAMS transactions:raw >      (solo mensajes nuevos sin asignar)
-  2. Valida el esquema JSON básico de la transacción.
-  3. Lee el estado del Circuit Breaker desde Redis (cb:state:openrouter).
-  4. Enrutamiento simplificado (OpenRouter primario, Ollama solo fallback):
-       - cb:state:openrouter == 'OPEN'   -> x-routing-target: local  (Ollama)
-       - cualquier otro estado           -> x-routing-target: cloud  (OpenRouter)
-  5. Publica en transactions:enrichment con cabecera x-routing-target,
-     correlation_id y retry_count=0 para trazabilidad y control de reintentos.
-  6. XACK en transactions:raw.
+  2. Extrae el contexto de traza OpenTelemetry del traceparent del mensaje.
+  3. Valida el esquema JSON básico de la transacción.
+  4. Lee el estado del Circuit Breaker desde Redis (cb:state:openrouter).
+  5. Enrutamiento: cb OPEN -> local (Ollama); cualquier otro -> cloud (OpenRouter).
+  6. Publica en transactions:enrichment con cabecera x-routing-target,
+     correlation_id, retry_count=0 E inyecta traceparent (trazabilidad continua).
+  7. XACK en transactions:raw.
 
 Nunca deja un mensaje atascado: eventos malformados se descartan con XACK.
+
+Logging estructurado JSON (structlog) con trace_id / span_id automáticos.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import logging
 import os
 import signal
 import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+import structlog
 from dotenv import load_dotenv
 from redis.asyncio import Redis
 from redis.exceptions import RedisError, ResponseError
 
+from telemetry import (
+    TraceContextTextMapPropagator,
+    configure_structlog,
+    extract_trace_context,
+    init_observability,
+    inject_trace_context,
+)
+
 load_dotenv()
+
+configure_structlog("agent-router", os.getenv("LOG_LEVEL", "INFO"))
+log = structlog.get_logger("agent-router")
 
 # ---------------------------------------------------------------------------
 # Configuración (variables de entorno / docker-compose)
@@ -63,11 +75,20 @@ REQUIRED_FIELDS = (
     "timestamp",
 )
 
-logging.basicConfig(
-    level=os.getenv("LOG_LEVEL", "INFO"),
-    format="%(asctime)s %(levelname)s [agent-router] %(message)s",
+# Inicializa OpenTelemetry (traces + metrics) - Nivel 4, Paso 1 y Paso 2.
+tracer, meter = init_observability("agent-router")
+
+# Contadores custom de LLM (atributos: model, agent_name).
+llm_tokens_total = meter.create_counter(
+    name="logisense.llm.tokens.total",
+    unit="tokens",
+    description="Total de tokens (input + output) consumidos por llamadas LLM",
 )
-log = logging.getLogger(__name__)
+llm_cost_usd = meter.create_counter(
+    name="logisense.llm.cost.usd",
+    unit="USD",
+    description="Costo estimado en USD de llamadas LLM",
+)
 
 
 def validate_and_normalize(fields: dict[str, str]) -> dict[str, Any]:
@@ -105,10 +126,10 @@ class AgentRouter:
                     REDIS_URL, decode_responses=True, socket_connect_timeout=5
                 )
                 await client.ping()
-                log.info("Conectado a Redis: %s", REDIS_URL)
+                log.info("redis_conectado", url=REDIS_URL)
                 return client
             except (RedisError, OSError) as exc:
-                log.warning("Esperando Redis (%s): %s", REDIS_URL, exc)
+                log.warning("esperando_redis", url=REDIS_URL, error=str(exc))
                 await asyncio.sleep(2)
         raise RuntimeError("detenido antes de conectar a Redis")
 
@@ -118,11 +139,18 @@ class AgentRouter:
         for stream in (STREAM_IN, STREAM_OUT):
             try:
                 await self.redis.xgroup_create(stream, GROUP, id="0", mkstream=True)
-                log.info("Consumer group '%s' creado en '%s' (id=0)", GROUP, stream)
+                log.info(
+                    "consumer_group_creado",
+                    grupo=GROUP,
+                    stream=stream,
+                    id="0",
+                )
             except ResponseError as exc:
                 if "BUSYGROUP" in str(exc):
                     log.info(
-                        "Consumer group '%s' ya existe en '%s'", GROUP, stream
+                        "consumer_group_ya_existe",
+                        grupo=GROUP,
+                        stream=stream,
                     )
                 else:
                     raise
@@ -145,78 +173,99 @@ class AgentRouter:
 
         Devuelve True si se puede hacer XACK (nunca lanza por malformado).
         """
-        correlation_id = fields.get("correlation_id") or str(uuid.uuid4())
+        with tracer.start_as_current_span("router.process") as span:
+            span.set_attribute("messaging.message_id", msg_id)
+            span.set_attribute("messaging.stream_in", STREAM_IN)
+            span.set_attribute("messaging.stream_out", STREAM_OUT)
 
-        # Si el mensaje ya fue remediado por el agent-remediator, confiamos en
-        # que el payload está corregido y omitimos la validación estricta.
-        is_remediated = fields.get("x-remediated", "").lower() == "true"
+            correlation_id = fields.get("correlation_id") or str(uuid.uuid4())
+            span.set_attribute("correlation.id", correlation_id)
 
-        if not is_remediated:
-            try:
-                tx = validate_and_normalize(fields)
-            except (ValueError, KeyError, TypeError, AttributeError) as exc:
-                # Reintentar no lo arregla: se descarta (XACK) para no bloquear el PEL.
-                log.error("Evento malformado descartado (%s): %s", msg_id, exc)
-                return True
-        else:
-            tx = {
-                "transaction_id": str(fields.get("transaction_id", "")).strip(),
-                "store_id": str(fields.get("store_id", "")).strip(),
-                "product_id": str(fields.get("product_id", "")).strip(),
-                "quantity": str(fields.get("quantity", "")).strip(),
-                "unit_price": str(fields.get("unit_price", "")).strip(),
-                "timestamp": str(fields.get("timestamp", "")).strip(),
+            # Si el mensaje ya fue remediado por el agent-remediator, confiamos en
+            # que el payload está corregido y omitimos la validación estricta.
+            is_remediated = fields.get("x-remediated", "").lower() == "true"
+
+            if not is_remediated:
+                try:
+                    tx = validate_and_normalize(fields)
+                except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                    # Reintentar no lo arregla: se descarta (XACK) para no bloquear el PEL.
+                    span.set_attribute("mensaje.malformado", True)
+                    span.set_attribute("error", str(exc))
+                    log.error(
+                        "evento_malformado_descartado",
+                        message_id=msg_id,
+                        error=str(exc),
+                    )
+                    return True
+            else:
+                tx = {
+                    "transaction_id": str(fields.get("transaction_id", "")).strip(),
+                    "store_id": str(fields.get("store_id", "")).strip(),
+                    "product_id": str(fields.get("product_id", "")).strip(),
+                    "quantity": str(fields.get("quantity", "")).strip(),
+                    "unit_price": str(fields.get("unit_price", "")).strip(),
+                    "timestamp": str(fields.get("timestamp", "")).strip(),
+                }
+
+            span.set_attribute("transaction.id", tx["transaction_id"])
+
+            # Enrutamiento simplificado: OpenRouter es primario por defecto;
+            # Ollama es SOLO fallback cuando el CB está OPEN.
+            cb_state = await self.read_cb_state()
+            cb_open = cb_state == "OPEN"
+
+            if cb_open:
+                target = "local"
+                reason = "circuito abierto (CB OPEN) -> fallback Ollama"
+                span.set_attribute("routing.target", "local")
+                span.set_attribute("cb.state", "OPEN")
+            else:
+                target = "cloud"
+                reason = "OpenRouter primario (DeepSeek)"
+                span.set_attribute("routing.target", "cloud")
+                span.set_attribute("cb.state", cb_state or "cerrado")
+
+            out_fields = {
+                "transaction_id": tx["transaction_id"],
+                "store_id": tx["store_id"],
+                "product_id": tx["product_id"],
+                "quantity": tx["quantity"],
+                "unit_price": tx["unit_price"],
+                "timestamp": tx["timestamp"],
+                "correlation_id": correlation_id,
+                "x-routing-target": target,
+                "routing_reason": reason,
+                "retry_count": fields.get("retry_count", "0"),
+                "x-remediated": fields.get("x-remediated", "false"),
+                "remediation_count": fields.get("remediation_count", "0"),
+                "source_stream": STREAM_IN,
+                "source_id": msg_id,
             }
 
-        # Enrutamiento simplificado: OpenRouter es primario por defecto;
-        # Ollama es SOLO fallback cuando el CB está OPEN.
-        cb_state = await self.read_cb_state()
-        cb_open = cb_state == "OPEN"
+            assert self.redis is not None
+            # Inyecta traceparent del span actual para continuar la traza en el
+            # servicio consumidor (agent-analyst).
+            out_fields = inject_trace_context(out_fields)
+            await self.redis.xadd(STREAM_OUT, out_fields, id="*")
 
-        if cb_open:
-            target = "local"
-            reason = "circuito abierto (CB OPEN) -> fallback Ollama"
-        else:
-            target = "cloud"
-            reason = "OpenRouter primario (DeepSeek)"
+            # Métrica de enrutamiento dinámico para el dashboard.
+            if target == "cloud":
+                await self.redis.incr(METRIC_ROUTING_CLOUD)
+            else:
+                await self.redis.incr(METRIC_ROUTING_LOCAL)
 
-        out_fields = {
-            "transaction_id": tx["transaction_id"],
-            "store_id": tx["store_id"],
-            "product_id": tx["product_id"],
-            "quantity": tx["quantity"],
-            "unit_price": tx["unit_price"],
-            "timestamp": tx["timestamp"],
-            "correlation_id": correlation_id,
-            "x-routing-target": target,
-            "routing_reason": reason,
-            "retry_count": fields.get("retry_count", "0"),
-            "x-remediated": fields.get("x-remediated", "false"),
-            "remediation_count": fields.get("remediation_count", "0"),
-            "source_stream": STREAM_IN,
-            "source_id": msg_id,
-        }
-
-        assert self.redis is not None
-        await self.redis.xadd(STREAM_OUT, out_fields, id="*")
-
-        # Métrica de enrutamiento dinámico para el dashboard.
-        if target == "cloud":
-            await self.redis.incr(METRIC_ROUTING_CLOUD)
-        else:
-            await self.redis.incr(METRIC_ROUTING_LOCAL)
-
-        log.info(
-            "tx=%s corr=%s remediado=%s cb=%s -> %s (%s) -> %s",
-            tx["transaction_id"],
-            correlation_id[:8],
-            is_remediated,
-            cb_state or "cerrado",
-            target,
-            reason,
-            STREAM_OUT,
-        )
-        return True
+            log.info(
+                "mensaje_enrutado",
+                transaction_id=tx["transaction_id"],
+                correlation_id=correlation_id[:8],
+                remediado=is_remediated,
+                cb=cb_state or "cerrado",
+                target=target,
+                reason=reason,
+                stream_out=STREAM_OUT,
+            )
+            return True
 
     # ------------------------------------------------------------------ #
     # Redis Streams
@@ -259,11 +308,11 @@ class AgentRouter:
         await self.ensure_group()
 
         log.info(
-            "Router arrancado: entrada=%s grupo=%s salida=%s dlq_max_retries=%d",
-            STREAM_IN,
-            GROUP,
-            STREAM_OUT,
-            DLQ_MAX_RETRIES,
+            "router_arrancado",
+            entrada=STREAM_IN,
+            grupo=GROUP,
+            salida=STREAM_OUT,
+            dlq_max_retries=DLQ_MAX_RETRIES,
         )
         while not self.stop.is_set():
             # Publicar heartbeat para que el dashboard sepa que el agente vive.
@@ -277,14 +326,22 @@ class AgentRouter:
                 )
             except ResponseError as exc:
                 if "NOGROUP" in str(exc):
-                    log.warning("Consumer group no existe; recreando...")
+                    log.warning("consumer_group_no_existe_recreando")
                     await self.ensure_group()
                     continue
-                log.error("Redis no disponible en XREADGROUP: %s; reintento en 2s", exc)
+                log.error(
+                    "redis_no_disponible_xreadgroup",
+                    error=str(exc),
+                    reintento_s=2,
+                )
                 await asyncio.sleep(2)
                 continue
             except (RedisError, OSError) as exc:
-                log.error("Redis no disponible en XREADGROUP: %s; reintento en 2s", exc)
+                log.error(
+                    "redis_no_disponible_xreadgroup",
+                    error=str(exc),
+                    reintento_s=2,
+                )
                 await asyncio.sleep(2)
                 continue
 
@@ -293,23 +350,36 @@ class AgentRouter:
                 try:
                     await self._replay_pending()
                 except (RedisError, OSError) as exc:
-                    log.error("Redis no disponible reintentando pendientes: %s", exc)
+                    log.error(
+                        "redis_no_disponible_reintentando_pendientes",
+                        error=str(exc),
+                    )
                     await asyncio.sleep(2)
                 continue
 
             for msg_id, fields in messages:
-                try:
-                    ok = await self.process_message(msg_id, fields)
-                except Exception as exc:
-                    log.error("Fallo procesando %s: %s; sin XACK", msg_id, exc)
-                    ok = False
-                if ok:
+                # Activa el contexto de traza del mensaje antes de procesarlo.
+                with extract_trace_context(fields):
                     try:
-                        await self.redis.xack(STREAM_IN, GROUP, msg_id)
-                    except (RedisError, OSError) as exc:
-                        log.error("No se pudo XACK %s: %s", msg_id, exc)
+                        ok = await self.process_message(msg_id, fields)
+                    except Exception as exc:
+                        log.error(
+                            "fallo_procesando_sin_xack",
+                            message_id=msg_id,
+                            error=str(exc),
+                        )
+                        ok = False
+                    if ok:
+                        try:
+                            await self.redis.xack(STREAM_IN, GROUP, msg_id)
+                        except (RedisError, OSError) as exc:
+                            log.error(
+                                "no_se_pudo_xack",
+                                message_id=msg_id,
+                                error=str(exc),
+                            )
         await self.redis.aclose()
-        log.info("Router detenido.")
+        log.info("router_detenido")
 
 
 async def main() -> None:

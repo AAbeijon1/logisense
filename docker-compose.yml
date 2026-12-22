@@ -46,6 +46,83 @@ services:
     restart: unless-stopped
 
   # ---------------------------------------------------------------------------
+  # Trazabilidad distribuida (Nivel 4, Paso 1)
+  # OpenTelemetry Collector recibe OTLP en 4317 y exporta a Jaeger.
+  # Jaeger expone la UI en 16686.
+  # ---------------------------------------------------------------------------
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:latest
+    container_name: logisense-otel-collector
+    command: ["--config=/etc/otel-collector-config.yaml"]
+    volumes:
+      - ./otel-collector-config.yaml:/etc/otel-collector-config.yaml:ro
+    ports:
+      - "4317:4317"   # OTLP gRPC (recibe de los servicios Python)
+      - "9464:9464"   # Métricas en formato Prometheus (scrape de Prometheus)
+    networks:
+      - logisense-net
+    depends_on:
+      jaeger:
+        condition: service_started
+    restart: unless-stopped
+
+  jaeger:
+    image: jaegertracing/all-in-one:latest
+    container_name: logisense-jaeger
+    ports:
+      - "16686:16686" # UI de Jaeger
+    networks:
+      - logisense-net
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Monitoreo (Nivel 4, Paso 2)
+  # OpenTelemetry Collector expone métricas en 9464 (formato Prometheus).
+  # Prometheus hace scrape al collector y expone su API en 9090.
+  # ---------------------------------------------------------------------------
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: logisense-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--web.enable-lifecycle"
+    networks:
+      - logisense-net
+    depends_on:
+      otel-collector:
+        condition: service_started
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Visualización (Nivel 4, Paso 3)
+  # Grafana con provisioning automático de datasources y dashboard.
+  # ---------------------------------------------------------------------------
+  grafana:
+    image: grafana/grafana:latest
+    container_name: logisense-grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    ports:
+      - "3001:3000"
+    volumes:
+      - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+    networks:
+      - logisense-net
+    depends_on:
+      prometheus:
+        condition: service_started
+      jaeger:
+        condition: service_started
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
   # Ollama: modelo de lenguaje local (llama3:8b) para el enrutamiento "local".
   # Los agentes se comunican con ollama:11434.
   # ---------------------------------------------------------------------------
@@ -135,6 +212,7 @@ services:
       QRY_DB_URL: ${QRY_DB_URL:-postgresql://logisense:secret@postgres-qry:5432/logisense_qry}
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4317}
     ports:
       - "8000:8000"
     depends_on:
@@ -175,6 +253,7 @@ services:
       COMPLEX_QUANTITY_MIN: ${COMPLEX_QUANTITY_MIN:-3}
       COMPLEX_PRICE_MIN: ${COMPLEX_PRICE_MIN:-50.0}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4317}
     depends_on:
       redis:
         condition: service_healthy
@@ -209,6 +288,7 @@ services:
       OPENROUTER_TIMEOUT_S: ${OPENROUTER_TIMEOUT_S:-10}
       REMEDIATION_MAX_ATTEMPTS: ${REMEDIATION_MAX_ATTEMPTS:-2}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4317}
     depends_on:
       redis:
         condition: service_healthy
@@ -241,6 +321,7 @@ services:
       DLQ_STREAM: ${DLQ_STREAM:-transactions:dlq}
       DLQ_MAX_RETRIES: ${DLQ_MAX_RETRIES:-3}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4317}
     depends_on:
       redis:
         condition: service_healthy
@@ -265,6 +346,7 @@ services:
       ACTION_CONSUMER_NAME: ${ACTION_CONSUMER_NAME:-agent-action-1}
       STREAM_BLOCK_MS: ${STREAM_BLOCK_MS:-5000}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4317}
     depends_on:
       redis:
         condition: service_healthy

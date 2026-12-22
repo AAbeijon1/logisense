@@ -1,4 +1,4 @@
-"""LogiSense - Agent Remediator (Nivel 3, Paso 3).
+"""LogiSense - Agent Remediator (Nivel 3, Paso 3 + Nivel 4, Paso 1).
 
 Transforma la Dead Letter Queue (DLQ) de un "cementerio de datos" a una
 "estación de reparación autónoma", corrigiendo payloads malformados sin
@@ -7,9 +7,10 @@ intervención humana.
 Flujo de un mensaje:
   1. XREADGROUP GROUP remediator-group <consumer> COUNT 1 BLOCK N
      STREAMS transactions:dlq >
-  2. Si remediation_count >= REMEDIATION_MAX_ATTEMPTS (2):
+  2. Extrae el contexto de traza OpenTelemetry del traceparent del mensaje.
+  3. Si remediation_count >= REMEDIATION_MAX_ATTEMPTS (2):
      -> publica en transactions:dlq-final (alerta humana) y XACK.
-  3. Si remediation_count < 2:
+  4. Si remediation_count < 2:
      -> construye prompt con dlq_reason + esquema básico.
      -> llama a OpenRouter (deepseek/deepseek-v4.1-flash-1214).
      -> valida que la respuesta sea JSON parseable con campos requeridos.
@@ -19,6 +20,8 @@ Flujo de un mensaje:
         re-publica en transactions:dlq, XACK del original.
 
 Siempre hace XACK: nunca deja un mensaje atascado en el PEL de la DLQ.
+
+Logging estructurado JSON (structlog) con trace_id / span_id automáticos.
 """
 
 from __future__ import annotations
@@ -26,20 +29,32 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import logging
 import os
 import signal
 import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+import structlog
 import httpx
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
 from redis.asyncio import Redis
 from redis.exceptions import RedisError, ResponseError
 
+from telemetry import (
+    TraceContextTextMapPropagator,
+    configure_structlog,
+    extract_llm_usage,
+    extract_trace_context,
+    init_observability,
+    inject_trace_context,
+)
+
 load_dotenv()
+
+configure_structlog("agent-remediator", os.getenv("LOG_LEVEL", "INFO"))
+log = structlog.get_logger("agent-remediator")
 
 # ---------------------------------------------------------------------------
 # Configuración
@@ -91,11 +106,32 @@ SCHEMA_DESCRIPCION = (
     "}"
 )
 
-logging.basicConfig(
-    level=os.getenv("LOG_LEVEL", "INFO"),
-    format="%(asctime)s %(levelname)s [agent-remediator] %(message)s",
+# Inicializa OpenTelemetry (traces + metrics) - Nivel 4, Paso 1 y Paso 2.
+tracer, meter = init_observability("agent-remediator")
+
+# Contadores custom de LLM (atributos: model, agent_name).
+llm_tokens_total = meter.create_counter(
+    name="logisense.llm.tokens.total",
+    unit="tokens",
+    description="Total de tokens (input + output) consumidos por llamadas LLM",
 )
-log = logging.getLogger(__name__)
+llm_cost_usd = meter.create_counter(
+    name="logisense.llm.cost.usd",
+    unit="USD",
+    description="Costo estimado en USD de llamadas LLM",
+)
+
+# Contador de remediaciones exitosas (reinyectadas a transactions:raw).
+remediation_success_total = meter.create_counter(
+    name="logisense.remediation.success_total",
+    unit="messages",
+    description="Total de mensajes remediados exitosamente y reinyectados a transactions:raw",
+)
+remediation_failed_total = meter.create_counter(
+    name="logisense.remediation.failed_total",
+    unit="messages",
+    description="Total de mensajes enviados a dlq-final tras agotar remediación",
+)
 
 
 class AgentRemediator:
@@ -115,10 +151,10 @@ class AgentRemediator:
                     REDIS_URL, decode_responses=True, socket_connect_timeout=5
                 )
                 await client.ping()
-                log.info("Conectado a Redis: %s", REDIS_URL)
+                log.info("redis_conectado", url=REDIS_URL)
                 return client
             except (RedisError, OSError) as exc:
-                log.warning("Esperando Redis (%s): %s", REDIS_URL, exc)
+                log.warning("esperando_redis", url=REDIS_URL, error=str(exc))
                 await asyncio.sleep(2)
         raise RuntimeError("detenido antes de conectar a Redis")
 
@@ -128,11 +164,18 @@ class AgentRemediator:
         for stream in (STREAM_IN, STREAM_RAW, STREAM_FINAL):
             try:
                 await self.redis.xgroup_create(stream, GROUP, id="0", mkstream=True)
-                log.info("Consumer group '%s' creado en '%s' (id=0)", GROUP, stream)
+                log.info(
+                    "consumer_group_creado",
+                    grupo=GROUP,
+                    stream=stream,
+                    id="0",
+                )
             except ResponseError as exc:
                 if "BUSYGROUP" in str(exc):
                     log.info(
-                        "Consumer group '%s' ya existe en '%s'", GROUP, stream
+                        "consumer_group_ya_existe",
+                        grupo=GROUP,
+                        stream=stream,
                     )
                 else:
                     raise
@@ -140,8 +183,11 @@ class AgentRemediator:
     # ------------------------------------------------------------------ #
     # Llamada a OpenRouter para remediación
     # ------------------------------------------------------------------ #
-    async def call_openrouter_remediate(self, prompt: str) -> str | None:
-        """Envía el prompt a OpenRouter y devuelve la respuesta raw (string)."""
+    async def call_openrouter_remediate(self, prompt: str) -> dict[str, Any]:
+        """Envía el prompt a OpenRouter y devuelve raw + usage para telemetría.
+
+        Devuelve: {"raw": str|None, "usage_raw": dict}
+        """
         if self.openai is None:
             self.openai = AsyncOpenAI(
                 base_url=OPENROUTER_BASE_URL,
@@ -149,26 +195,61 @@ class AgentRemediator:
                 timeout=OPENROUTER_TIMEOUT_S,
                 max_retries=1,
             )
-        completion = await self.openai.chat.completions.create(
-            model=OPENROUTER_MODEL,
-            messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "Eres un experto en reparación de payloads JSON de "
-                        "transacciones retail. Respondes ÚNICAMENTE con el "
-                        "objeto JSON corregido, sin markdown, sin explicaciones, "
-                        "sin texto adicional."
-                    ),
-                },
-                {"role": "user", "content": prompt},
-            ],
-            max_tokens=200,
-            temperature=0.1,
-            extra_headers={"X-Title": "LogiSense-Remediator"},
-        )
+        attributes = {
+            "gen_ai.system": "openrouter",
+            "gen_ai.request.model": OPENROUTER_MODEL,
+            "gen_ai.operation.name": "chat",
+        }
+        with tracer.start_as_current_span("gen_ai.client", attributes=attributes) as span:
+            completion = await self.openai.chat.completions.create(
+                model=OPENROUTER_MODEL,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": (
+                            "Eres un experto en reparación de payloads JSON de "
+                            "transacciones retail. Respondes ÚNICAMENTE con el "
+                            "objeto JSON corregido, sin markdown, sin explicaciones, "
+                            "sin texto adicional."
+                        ),
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+                max_tokens=200,
+                temperature=0.1,
+                extra_headers={"X-Title": "LogiSense-Remediator"},
+            )
         raw = completion.choices[0].message.content if completion.choices else None
-        return raw
+        usage_raw: dict[str, Any] = {}
+        if getattr(completion, "usage", None):
+            usage_raw = {
+                "prompt_tokens": completion.usage.prompt_tokens,
+                "completion_tokens": completion.usage.completion_tokens,
+                "total_tokens": completion.usage.total_tokens,
+            }
+        # Atributos semánticos de uso y métricas OTel.
+        usage = extract_llm_usage(usage_raw, "openrouter")
+        span.set_attribute("gen_ai.usage.input_tokens", usage["input_tokens"])
+        span.set_attribute("gen_ai.usage.output_tokens", usage["output_tokens"])
+        total_tokens = usage["input_tokens"] + usage["output_tokens"]
+        cost = usage["estimated_cost_usd"]
+        llm_tokens_total.add(
+            total_tokens, {"model": OPENROUTER_MODEL, "agent_name": "agent-remediator"}
+        )
+        llm_cost_usd.add(
+            cost, {"model": OPENROUTER_MODEL, "agent_name": "agent-remediator"}
+        )
+        span.set_attribute("gen_ai.response.finish_reason", "stop")
+        log.info(
+            "llm_llamada_completada",
+            provider="openrouter",
+            model=OPENROUTER_MODEL,
+            input_tokens=usage["input_tokens"],
+            output_tokens=usage["output_tokens"],
+            total_tokens=total_tokens,
+            estimated_cost_usd=cost,
+        )
+        return {"raw": raw, "usage_raw": usage_raw}
 
     # ------------------------------------------------------------------ #
     # Validación de JSON remediado
@@ -227,115 +308,148 @@ class AgentRemediator:
         tx_id = fields.get("transaction_id", "")[:8]
         dlq_reason = fields.get("dlq_reason", "desconocido")
 
-        # Límite alcanzado: enviar a dlq-final (alerta humana).
-        if remediation_count >= REMEDIATION_MAX_ATTEMPTS:
-            final_fields = dict(fields)
-            final_fields["remediation_count"] = str(remediation_count)
-            final_fields["dlq_final_reason"] = (
-                f"Remediación agotada tras {REMEDIATION_MAX_ATTEMPTS} intentos"
+        with tracer.start_as_current_span("remediator.process") as span:
+            span.set_attribute("messaging.message_id", msg_id)
+            span.set_attribute("messaging.stream_in", STREAM_IN)
+            span.set_attribute("messaging.stream_raw", STREAM_RAW)
+            span.set_attribute("messaging.stream_final", STREAM_FINAL)
+            span.set_attribute("transaction.id", tx_id)
+            span.set_attribute("correlation.id", correlation_id)
+            span.set_attribute("remediation_count", remediation_count)
+            span.set_attribute("dlq_reason", dlq_reason)
+
+            # Límite alcanzado: enviar a dlq-final (alerta humana).
+            if remediation_count >= REMEDIATION_MAX_ATTEMPTS:
+                final_fields = dict(fields)
+                final_fields["remediation_count"] = str(remediation_count)
+                final_fields["dlq_final_reason"] = (
+                    f"Remediación agotada tras {REMEDIATION_MAX_ATTEMPTS} intentos"
+                )
+                final_fields["dlq_final_at"] = datetime.now(timezone.utc).isoformat()
+                final_fields["source_stream"] = STREAM_IN
+                final_fields["source_id"] = msg_id
+
+                assert self.redis is not None
+                # Inyecta traceparent para trazabilidad de la alerta humana.
+                final_fields = inject_trace_context(final_fields)
+                await self.redis.xadd(STREAM_FINAL, final_fields, id="*")
+                await self.redis.incr(METRIC_REMEDIATION_FAILED)
+                remediation_failed_total.add(
+                    1, {"agent_name": "agent-remediator"}
+                )
+                log.warning(
+                    "mensaje_a_dlq_final",
+                    transaction_id=tx_id,
+                    correlation_id=correlation_id,
+                    remediation_count=remediation_count,
+                    max_attempts=REMEDIATION_MAX_ATTEMPTS,
+                    stream=STREAM_FINAL,
+                )
+                return True  # XACK del original en DLQ
+
+            # Intento de remediación con LLM (primario).
+            llm_ok = False
+            remediated: dict[str, Any] | None = None
+            prompt = (
+                "Repara este payload JSON de transacción retail. Motivo del error: "
+                f"{dlq_reason}. Campos requeridos: {', '.join(REQUIRED_FIELDS)}. "
+                f"Esquema: {SCHEMA_DESCRIPCION}. Payload actual: "
+                + json.dumps(fields, ensure_ascii=False)
+                + ". Responde ÚNICAMENTE con el objeto JSON corregido."
             )
-            final_fields["dlq_final_at"] = datetime.now(timezone.utc).isoformat()
-            final_fields["source_stream"] = STREAM_IN
-            final_fields["source_id"] = msg_id
+
+            try:
+                llm_result = await self.call_openrouter_remediate(prompt)
+                raw_response = llm_result.get("raw")
+                log.info(
+                    "remediador_respuesta_llm",
+                    transaction_id=tx_id,
+                    correlation_id=correlation_id,
+                    intento=remediation_count + 1,
+                    max_attempts=REMEDIATION_MAX_ATTEMPTS,
+                    respuesta=(raw_response or "")[:200],
+                )
+                remediated = self.validate_remediated_json(raw_response)
+                if remediated is not None:
+                    llm_ok = True
+                    log.info(
+                        "remediacion_exitosa_llm",
+                        transaction_id=tx_id,
+                        correlation_id=correlation_id,
+                        modelo="deepseek",
+                    )
+            except Exception as exc:
+                log.warning(
+                    "remediador_llamada_llm_fallo",
+                    transaction_id=tx_id,
+                    correlation_id=correlation_id,
+                    error_type=type(exc).__name__,
+                    error=str(exc),
+                )
+
+            # Fallback heurístico determinístico si el LLM no está disponible
+            # o no devolvió JSON válido. Esto garantiza que el pipeline sea
+            # realmente self-healing sin intervención humana.
+            if not llm_ok:
+                log.warning(
+                    "remediador_activando_heuristica",
+                    transaction_id=tx_id,
+                    correlation_id=correlation_id,
+                    motivo="LLM no disponible o respuesta invalido",
+                )
+                remediated = self.heal_heuristically(fields)
+                if remediated is not None:
+                    log.info(
+                        "remediacion_exitosa_heuristica",
+                        transaction_id=tx_id,
+                        correlation_id=correlation_id,
+                    )
+                else:
+                    log.error(
+                        "remediador_heuristica_tambien_fallo",
+                        transaction_id=tx_id,
+                        correlation_id=correlation_id,
+                    )
+                    return await self._requeue_dlq(
+                        msg_id,
+                        fields,
+                        remediation_count + 1,
+                        Exception("LLM y heurística no pudieron reparar el payload"),
+                    )
+
+            # Remediación exitosa (LLM o heurística): reinyectar en transactions:raw.
+            new_count = remediation_count + 1
+            raw_fields = dict(remediated)
+            # Asegurar que todos los campos sean strings para Redis.
+            for key in REQUIRED_FIELDS:
+                if key in raw_fields:
+                    raw_fields[key] = str(raw_fields[key])
+            raw_fields["correlation_id"] = fields.get("correlation_id") or str(uuid.uuid4())
+            raw_fields["x-remediated"] = "true"
+            raw_fields["remediation_count"] = str(new_count)
+            raw_fields["remediated_at"] = datetime.now(timezone.utc).isoformat()
+            raw_fields["source_stream"] = STREAM_IN
+            raw_fields["source_id"] = msg_id
+            raw_fields["dlq_reason"] = dlq_reason
 
             assert self.redis is not None
-            await self.redis.xadd(STREAM_FINAL, final_fields, id="*")
-            await self.redis.incr(METRIC_REMEDIATION_FAILED)
-            log.warning(
-                "tx=%s corr=%s DLQ-FINAL: remediación agotada (%d/%d) -> %s",
-                tx_id,
-                correlation_id,
-                remediation_count,
-                REMEDIATION_MAX_ATTEMPTS,
-                STREAM_FINAL,
+            # Inyecta traceparent del span actual para continuar la traza cuando
+            # el mensaje remediado vuelva a leerse por router / worker.
+            raw_fields = inject_trace_context(raw_fields)
+            await self.redis.xadd(STREAM_RAW, raw_fields, id="*")
+            await self.redis.incr(METRIC_REMEDIATION_SUCCESS)
+            remediation_success_total.add(
+                1, {"agent_name": "agent-remediator"}
+            )
+            log.info(
+                "mensaje_remediado_reinyectado",
+                transaction_id=tx_id,
+                correlation_id=correlation_id,
+                stream=STREAM_RAW,
+                x_remediated=True,
+                remediation_count=new_count,
             )
             return True  # XACK del original en DLQ
-
-        # Intento de remediación con LLM (primario).
-        llm_ok = False
-        remediated: dict[str, Any] | None = None
-
-        try:
-            raw_response = await self.call_openrouter_remediate(prompt)
-            log.info(
-                "tx=%s corr=%s remediación intento %d/%d: respuesta LLM=%r",
-                tx_id,
-                correlation_id,
-                remediation_count + 1,
-                REMEDIATION_MAX_ATTEMPTS,
-                (raw_response or "")[:200],
-            )
-            remediated = self.validate_remediated_json(raw_response)
-            if remediated is not None:
-                llm_ok = True
-                log.info(
-                    "tx=%s corr=%s remediación EXITOSA vía LLM (deepseek)",
-                    tx_id,
-                    correlation_id,
-                )
-        except Exception as exc:
-            log.warning(
-                "tx=%s corr=%s llamada LLM falló (%s: %s)",
-                tx_id,
-                correlation_id,
-                type(exc).__name__,
-                exc,
-            )
-
-        # Fallback heurístico determinístico si el LLM no está disponible
-        # o no devolvió JSON válido. Esto garantiza que el pipeline sea
-        # realmente self-healing sin intervención humana.
-        if not llm_ok:
-            log.warning(
-                "tx=%s corr=%s LLM no disponible o respuesta inválido -> "
-                "activando remediación heurística determinística",
-                tx_id,
-                correlation_id,
-            )
-            remediated = self.heal_heuristically(fields)
-            if remediated is not None:
-                log.info(
-                    "tx=%s corr=%s remediación EXITOSA vía heurística",
-                    tx_id,
-                    correlation_id,
-                )
-            else:
-                log.error(
-                    "tx=%s corr=%s heurística también falló -> re-publicar en DLQ",
-                    tx_id,
-                    correlation_id,
-                )
-                return await self._requeue_dlq(
-                    msg_id, fields, remediation_count + 1,
-                    Exception("LLM y heurística no pudieron reparar el payload"),
-                )
-
-        # Remediación exitosa (LLM o heurística): reinyectar en transactions:raw.
-        new_count = remediation_count + 1
-        raw_fields = dict(remediated)
-        # Asegurar que todos los campos sean strings para Redis.
-        for key in REQUIRED_FIELDS:
-            if key in raw_fields:
-                raw_fields[key] = str(raw_fields[key])
-        raw_fields["correlation_id"] = fields.get("correlation_id") or str(uuid.uuid4())
-        raw_fields["x-remediated"] = "true"
-        raw_fields["remediation_count"] = str(new_count)
-        raw_fields["remediated_at"] = datetime.now(timezone.utc).isoformat()
-        raw_fields["source_stream"] = STREAM_IN
-        raw_fields["source_id"] = msg_id
-        raw_fields["dlq_reason"] = dlq_reason
-
-        assert self.redis is not None
-        await self.redis.xadd(STREAM_RAW, raw_fields, id="*")
-        await self.redis.incr(METRIC_REMEDIATION_SUCCESS)
-        log.info(
-            "tx=%s corr=%s REMEDIADO: reinyectado en %s con x-remediated=true remediation_count=%d",
-            tx_id,
-            correlation_id,
-            STREAM_RAW,
-            new_count,
-        )
-        return True  # XACK del original en DLQ
 
     def heal_heuristically(self, fields: dict[str, str]) -> dict[str, Any] | None:
         """Intenta reparar el payload usando reglas determinísticas.
@@ -389,15 +503,17 @@ class AgentRemediator:
         retry_fields["retry_at"] = datetime.now(timezone.utc).isoformat()
 
         assert self.redis is not None
+        # Inyecta traceparent para mantener la traza en el re-queue.
+        retry_fields = inject_trace_context(retry_fields)
         await self.redis.xadd(STREAM_IN, retry_fields, id="*")
         log.warning(
-            "tx=%s corr=%s fallo remediación (intento %d/%d): %s -> re-publicado en %s",
-            fields.get("transaction_id", "")[:8],
-            fields.get("correlation_id", "")[:8],
-            new_count,
-            REMEDIATION_MAX_ATTEMPTS,
-            exc,
-            STREAM_IN,
+            "remediador_fallo_republicado_dlq",
+            transaction_id=fields.get("transaction_id", "")[:8],
+            correlation_id=fields.get("correlation_id", "")[:8],
+            intento=new_count,
+            max_attempts=REMEDIATION_MAX_ATTEMPTS,
+            error=str(exc),
+            stream=STREAM_IN,
         )
         return True  # XACK del original
 
@@ -446,13 +562,13 @@ class AgentRemediator:
         await self.ensure_group()
 
         log.info(
-            "Remediator arrancado: entrada=%s grupo=%s raw=%s final=%s max_attempts=%d model=%s",
-            STREAM_IN,
-            GROUP,
-            STREAM_RAW,
-            STREAM_FINAL,
-            REMEDIATION_MAX_ATTEMPTS,
-            OPENROUTER_MODEL,
+            "remediator_arrancado",
+            entrada=STREAM_IN,
+            grupo=GROUP,
+            raw=STREAM_RAW,
+            final=STREAM_FINAL,
+            max_attempts=REMEDIATION_MAX_ATTEMPTS,
+            modelo=OPENROUTER_MODEL,
         )
         while not self.stop.is_set():
             # Publicar heartbeat para que el dashboard sepa que el agente vive.
@@ -466,14 +582,22 @@ class AgentRemediator:
                 )
             except ResponseError as exc:
                 if "NOGROUP" in str(exc):
-                    log.warning("Consumer group no existe; recreando...")
+                    log.warning("consumer_group_no_existe_recreando")
                     await self.ensure_group()
                     continue
-                log.error("Redis no disponible en XREADGROUP: %s; reintento en 2s", exc)
+                log.error(
+                    "redis_no_disponible_xreadgroup",
+                    error=str(exc),
+                    reintento_s=2,
+                )
                 await asyncio.sleep(2)
                 continue
             except (RedisError, OSError) as exc:
-                log.error("Redis no disponible en XREADGROUP: %s; reintento en 2s", exc)
+                log.error(
+                    "redis_no_disponible_xreadgroup",
+                    error=str(exc),
+                    reintento_s=2,
+                )
                 await asyncio.sleep(2)
                 continue
 
@@ -482,26 +606,39 @@ class AgentRemediator:
                 try:
                     await self._replay_pending()
                 except (RedisError, OSError) as exc:
-                    log.error("Redis no disponible reintentando pendientes: %s", exc)
+                    log.error(
+                        "redis_no_disponible_reintentando_pendientes",
+                        error=str(exc),
+                    )
                     await asyncio.sleep(2)
                 continue
 
             for msg_id, fields in messages:
-                try:
-                    ok = await self.process_message(msg_id, fields)
-                except Exception as exc:
-                    log.error("Fallo procesando %s: %s; sin XACK", msg_id, exc)
-                    ok = False
-                # XACK siempre (remediado, re-queue o dlq-final): nunca atascado.
-                if ok:
+                # Activa el contexto de traza del mensaje antes de procesarlo.
+                with extract_trace_context(fields):
                     try:
-                        await self.redis.xack(STREAM_IN, GROUP, msg_id)
-                    except (RedisError, OSError) as exc:
-                        log.error("No se pudo XACK %s: %s", msg_id, exc)
+                        ok = await self.process_message(msg_id, fields)
+                    except Exception as exc:
+                        log.error(
+                            "fallo_procesando_sin_xack",
+                            message_id=msg_id,
+                            error=str(exc),
+                        )
+                        ok = False
+                    # XACK siempre (remediado, re-queue o dlq-final): nunca atascado.
+                    if ok:
+                        try:
+                            await self.redis.xack(STREAM_IN, GROUP, msg_id)
+                        except (RedisError, OSError) as exc:
+                            log.error(
+                                "no_se_pudo_xack",
+                                message_id=msg_id,
+                                error=str(exc),
+                            )
 
         await self.http.aclose()
         await self.redis.aclose()
-        log.info("Remediator detenido.")
+        log.info("remediator_detenido")
 
 
 async def main() -> None:

@@ -1,37 +1,49 @@
-"""LogiSense - API de ingesta (lado COMANDO del CQRS).
+"""LogiSense - API de ingesta (lado COMANDO del CQRS). Nivel 4, Paso 1.
 
 PRODUCTOR. Valida la transacción con Pydantic V2 estricto y la publica como
 evento en el Redis Stream `transactions:raw` con XADD *.
 
+Trazabilidad distribuida (OpenTelemetry):
+  * Cada publicación crea un span `ingest.publish` (hijo del span HTTP de
+    FastAPIInstrumentor) e inyecta el traceparent en el evento para que los
+    agentes consumidores continúen la misma traza a través de Redis Streams.
+
+Logging estructurado en JSON mediante structlog con trace_id / span_id
+automáticos del contexto OTel activo.
+
 No escribe en PostgreSQL ni consume el stream: eso es responsabilidad del
-worker (consumer group), que se implementa en el próximo paso.
+consumer group.
 """
 
 from __future__ import annotations
 
-import logging
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Annotated, Literal
 
+import structlog
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request, status
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, UUID4, field_validator
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
+from telemetry import (
+    TraceContextTextMapPropagator,
+    configure_structlog,
+    inject_trace_context,
+    init_observability,
+)
+
 load_dotenv()
+
+configure_structlog("ingest", os.getenv("LOG_LEVEL", "INFO"))
+log = structlog.get_logger("ingest")
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://redis:6379/0")
 TRANSACTIONS_STREAM = os.getenv("TRANSACTIONS_STREAM", "transactions:raw")
-
-logging.basicConfig(
-    level=os.getenv("LOG_LEVEL", "INFO"),
-    format="%(asctime)s %(levelname)s [ingest] %(message)s",
-)
-log = logging.getLogger(__name__)
 
 
 # -----------------------------------------------------------------------------
@@ -90,14 +102,34 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         socket_connect_timeout=2,
         socket_timeout=3,
     )
-    log.info("Ingest API lista. stream=%s redis=%s", TRANSACTIONS_STREAM, REDIS_URL)
+    log.info(
+        "ingest_api_listo",
+        stream=TRANSACTIONS_STREAM,
+        redis=REDIS_URL,
+    )
     try:
         yield
     finally:
         await app.state.redis.aclose()
 
 
-app = FastAPI(title="LogiSense Ingest API", version="0.2.0", lifespan=lifespan)
+app = FastAPI(title="LogiSense Ingest API", version="0.3.0", lifespan=lifespan)
+
+# Inicializa OpenTelemetry (traces + metrics) - Nivel 4, Paso 1 y Paso 2 e
+# instrumenta FastAPI (span HTTP del servidor por cada request).
+tracer, meter = init_observability("ingest", app=app)
+
+# Contadores custom de LLM (atributos: model, agent_name).
+llm_tokens_total = meter.create_counter(
+    name="logisense.llm.tokens.total",
+    unit="tokens",
+    description="Total de tokens (input + output) consumidos por llamadas LLM",
+)
+llm_cost_usd = meter.create_counter(
+    name="logisense.llm.cost.usd",
+    unit="USD",
+    description="Costo estimado en USD de llamadas LLM",
+)
 
 
 @app.get("/health")
@@ -118,22 +150,36 @@ async def ingest_transaction(payload: TransactionCreate, request: Request) -> Tr
     event = payload.model_dump(mode="json")
     redis: Redis = request.app.state.redis
 
-    try:
-        stream_id = await redis.xadd(TRANSACTIONS_STREAM, event, id="*")
-    except (RedisError, OSError) as exc:
-        log.error("Redis no disponible al publicar %s: %s", payload.transaction_id, exc)
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Redis no disponible; reintentá en unos segundos",
-        ) from exc
+    with tracer.start_as_current_span("ingest.publish") as span:
+        span.set_attribute("messaging.stream", TRANSACTIONS_STREAM)
+        span.set_attribute("transaction.id", str(payload.transaction_id))
+        span.set_attribute("messaging.operation", "publish")
+        try:
+            # Inyecta traceparent del span actual para continuar la traza en
+            # el servicio consumidor (router / worker).
+            stream_id = await redis.xadd(
+                TRANSACTIONS_STREAM, inject_trace_context(event), id="*"
+            )
+        except (RedisError, OSError) as exc:
+            span.record_exception(exc)
+            log.error(
+                "redis_no_disponible_al_publicar",
+                transaction_id=str(payload.transaction_id),
+                error=str(exc),
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Redis no disponible; reintentá en unos segundos",
+            ) from exc
 
-    log.info(
-        "tx=%s store=%s product=%s qty=%s -> stream=%s id=%s",
-        payload.transaction_id,
-        payload.store_id,
-        payload.product_id,
-        payload.quantity,
-        TRANSACTIONS_STREAM,
-        stream_id,
-    )
+        log.info(
+            "transaccion_ingestada",
+            transaction_id=str(payload.transaction_id),
+            store_id=payload.store_id,
+            product_id=payload.product_id,
+            quantity=payload.quantity,
+            unit_price=payload.unit_price,
+            stream=TRANSACTIONS_STREAM,
+            stream_id=stream_id,
+        )
     return TransactionAccepted(stream_id=stream_id)

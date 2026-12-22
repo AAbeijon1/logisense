@@ -1,40 +1,49 @@
-"""LogiSense - Agent Action (Nivel 3, Paso 2).
+"""LogiSense - Agent Action (Nivel 3, Paso 2 + Nivel 4, Paso 1).
 
 Flujo de un mensaje:
   1. XREADGROUP GROUP action-group <consumer> COUNT 1 BLOCK N
      STREAMS transactions:action >
-  2. Inserta la transacción en postgres-cmd con
+  2. Extrae el contexto de traza OpenTelemetry del traceparent del mensaje.
+  3. Inserta la transacción en postgres-cmd con
      ON CONFLICT (transaction_id) DO NOTHING -> idempotencia garantizada.
-  3. XACK en transactions:action.
+  4. XACK en transactions:action.
 
 Manejo de errores irrecuperables (DLQ):
   - El procesamiento se envuelve en try/except.
-  - Si ocurre una excepción (error de BD, parsing, etc.):
-      1. Lee retry_count del mensaje.
-      2. Si retry_count < DLQ_MAX_RETRIES: incrementa, vuelve a publicar en
-         el mismo stream de origen (transactions:action) y hace XACK.
-      3. Si retry_count >= DLQ_MAX_RETRIES: publica en transactions:dlq con
-         dlq_reason="Max retries exceeded" y hace XACK para liberar el grupo.
-  - Siempre se hace XACK tras éxito o DLQ: nunca deja un mensaje atascado en el PEL.
+  - Si ocurre una excepción: reintento (< DLQ_MAX_RETRIES) o DLQ (>=).
+  - Siempre se hace XACK tras éxito o DLQ: nunca deja un mensaje atascado.
+
+Logging estructurado JSON (structlog) con trace_id / span_id automáticos.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import logging
 import os
 import signal
 import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+import structlog
 import asyncpg
 from dotenv import load_dotenv
 from redis.asyncio import Redis
 from redis.exceptions import RedisError, ResponseError
 
+from telemetry import (
+    TraceContextTextMapPropagator,
+    configure_structlog,
+    extract_trace_context,
+    init_observability,
+    inject_trace_context,
+)
+
 load_dotenv()
+
+configure_structlog("agent-action", os.getenv("LOG_LEVEL", "INFO"))
+log = structlog.get_logger("agent-action")
 
 # ---------------------------------------------------------------------------
 # Configuración
@@ -57,11 +66,20 @@ HEARTBEAT_TTL_S = int(os.getenv("HEARTBEAT_TTL_S", "30"))
 # Límite de reintentos antes de enviar a DLQ.
 DLQ_MAX_RETRIES = int(os.getenv("DLQ_MAX_RETRIES", "3"))
 
-logging.basicConfig(
-    level=os.getenv("LOG_LEVEL", "INFO"),
-    format="%(asctime)s %(levelname)s [agent-action] %(message)s",
+# Inicializa OpenTelemetry (traces + metrics) - Nivel 4, Paso 1 y Paso 2.
+tracer, meter = init_observability("agent-action")
+
+# Contadores custom de LLM (atributos: model, agent_name).
+llm_tokens_total = meter.create_counter(
+    name="logisense.llm.tokens.total",
+    unit="tokens",
+    description="Total de tokens (input + output) consumidos por llamadas LLM",
 )
-log = logging.getLogger(__name__)
+llm_cost_usd = meter.create_counter(
+    name="logisense.llm.cost.usd",
+    unit="USD",
+    description="Costo estimado en USD de llamadas LLM",
+)
 
 INSERT_SQL = """
 INSERT INTO transactions
@@ -88,10 +106,10 @@ class AgentAction:
                     REDIS_URL, decode_responses=True, socket_connect_timeout=5
                 )
                 await client.ping()
-                log.info("Conectado a Redis: %s", REDIS_URL)
+                log.info("redis_conectado", url=REDIS_URL)
                 return client
             except (RedisError, OSError) as exc:
-                log.warning("Esperando Redis (%s): %s", REDIS_URL, exc)
+                log.warning("esperando_redis", url=REDIS_URL, error=str(exc))
                 await asyncio.sleep(2)
         raise RuntimeError("detenido antes de conectar a Redis")
 
@@ -99,10 +117,10 @@ class AgentAction:
         while not self.stop.is_set():
             try:
                 pool = await asyncpg.create_pool(CMD_DB_URL, min_size=1, max_size=4)
-                log.info("Conectado a PostgreSQL (command DB)")
+                log.info("postgres_conectado", db="logisense_cmd")
                 return pool
             except (asyncpg.PostgresError, OSError) as exc:
-                log.warning("Esperando PostgreSQL: %s", exc)
+                log.warning("esperando_postgres", error=str(exc))
                 await asyncio.sleep(2)
         raise RuntimeError("detenido antes de conectar a PostgreSQL")
 
@@ -112,10 +130,15 @@ class AgentAction:
         for stream in (STREAM, DLQ_STREAM):
             try:
                 await self.redis.xgroup_create(stream, GROUP, id="0", mkstream=True)
-                log.info("Consumer group '%s' creado en '%s' (id=0)", GROUP, stream)
+                log.info(
+                    "consumer_group_creado",
+                    grupo=GROUP,
+                    stream=stream,
+                    id="0",
+                )
             except ResponseError as exc:
                 if "BUSYGROUP" in str(exc):
-                    log.info("Consumer group '%s' ya existe en '%s'", GROUP, stream)
+                    log.info("consumer_group_ya_existe", grupo=GROUP, stream=stream)
                 else:
                     raise
 
@@ -123,43 +146,69 @@ class AgentAction:
     # Procesamiento de un mensaje
     # ------------------------------------------------------------------ #
     async def process_message(self, msg_id: str, fields: dict[str, str]) -> bool:
-        try:
-            tx_id = uuid.UUID(fields["transaction_id"])
-        except (KeyError, ValueError, AttributeError) as exc:
-            log.error("Mensaje sin transaction_id válido, descartado: %s", msg_id)
-            raise exc  # poison pill: se manejará con retry/DLQ
+        with tracer.start_as_current_span("action.process") as span:
+            span.set_attribute("messaging.message_id", msg_id)
+            span.set_attribute("messaging.stream_in", STREAM)
+            span.set_attribute("db.table", "transactions")
 
-        try:
-            quantity = int(fields["quantity"]) if fields.get("quantity") else 0
-            unit_price = float(fields["unit_price"]) if fields.get("unit_price") else 0.0
-        except (TypeError, ValueError) as exc:
-            log.error("quantity/unit_price inválidos en %s, descartado: %s", tx_id, msg_id)
-            raise exc  # poison pill: se manejará con retry/DLQ
+            try:
+                tx_id = uuid.UUID(fields["transaction_id"])
+            except (KeyError, ValueError, AttributeError) as exc:
+                span.set_attribute("mensaje.poison_pill", True)
+                span.set_attribute("error", str(exc))
+                log.error(
+                    "mensaje_sin_transaction_id_valido_descartado",
+                    message_id=msg_id,
+                    error=str(exc),
+                )
+                raise exc  # poison pill: se manejará con retry/DLQ
 
-        ts_raw = fields.get("timestamp", "")
-        try:
-            occurred_at = datetime.fromisoformat(ts_raw)
-            if occurred_at.tzinfo is None:
-                occurred_at = occurred_at.replace(tzinfo=timezone.utc)
-        except (TypeError, ValueError):
-            occurred_at = datetime.now(timezone.utc)
+            span.set_attribute("transaction.id", str(tx_id))
 
-        assert self.pool is not None
-        async with self.pool.acquire() as conn:
-            await conn.execute(
-                INSERT_SQL,
-                tx_id,
-                fields.get("store_id", ""),
-                fields.get("product_id", ""),
-                quantity,
-                unit_price,
-                occurred_at,
-                fields.get("insight") or None,
+            try:
+                quantity = int(fields["quantity"]) if fields.get("quantity") else 0
+                unit_price = float(fields["unit_price"]) if fields.get("unit_price") else 0.0
+            except (TypeError, ValueError) as exc:
+                span.set_attribute("error", str(exc))
+                log.error(
+                    "quantity_unit_price_invalidos",
+                    transaction_id=str(tx_id),
+                    message_id=msg_id,
+                    error=str(exc),
+                )
+                raise exc  # poison pill: se manejará con retry/DLQ
+
+            ts_raw = fields.get("timestamp", "")
+            try:
+                occurred_at = datetime.fromisoformat(ts_raw)
+                if occurred_at.tzinfo is None:
+                    occurred_at = occurred_at.replace(tzinfo=timezone.utc)
+            except (TypeError, ValueError):
+                occurred_at = datetime.now(timezone.utc)
+
+            assert self.pool is not None
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    INSERT_SQL,
+                    tx_id,
+                    fields.get("store_id", ""),
+                    fields.get("product_id", ""),
+                    quantity,
+                    unit_price,
+                    occurred_at,
+                    fields.get("insight") or None,
+                )
+            log.info(
+                "transaccion_persistida",
+                transaction_id=str(tx_id),
+                store_id=fields.get("store_id", ""),
+                product_id=fields.get("product_id", ""),
+                quantity=quantity,
+                unit_price=unit_price,
+                db="postgres-cmd",
+                idempotencia="ON CONFLICT DO NOTHING",
             )
-        log.info(
-            "tx=%s persistida en postgres-cmd (idempotente ON CONFLICT)", tx_id
-        )
-        return True
+            return True
 
     # ------------------------------------------------------------------ #
     # Reintento y DLQ
@@ -191,16 +240,18 @@ class AgentAction:
             retry_fields["retry_at"] = datetime.now(timezone.utc).isoformat()
 
             assert self.redis is not None
+            # Inyecta traceparent para mantener la traza en el reintento.
+            retry_fields = inject_trace_context(retry_fields)
             await self.redis.xadd(STREAM, retry_fields, id="*")
             log.warning(
-                "tx=%s corr=%s fallo (intento %d/%d): %s -> re-publicado en %s con retry_count=%d",
-                tx_id,
-                correlation_id,
-                new_retry_count,
-                DLQ_MAX_RETRIES,
-                exc,
-                STREAM,
-                new_retry_count,
+                "fallo_republicado_reintento",
+                transaction_id=tx_id,
+                correlation_id=correlation_id,
+                intento=new_retry_count,
+                max_reintentos=DLQ_MAX_RETRIES,
+                error=str(exc),
+                stream=STREAM,
+                retry_count=new_retry_count,
             )
             return True  # XACK del original
 
@@ -214,14 +265,16 @@ class AgentAction:
         dlq_fields["source_id"] = msg_id
 
         assert self.redis is not None
+        # Inyecta traceparent para que el remediador continúe la traza.
+        dlq_fields = inject_trace_context(dlq_fields)
         await self.redis.xadd(DLQ_STREAM, dlq_fields, id="*")
         log.warning(
-            "tx=%s corr=%s DLQ: reintentos agotados (%d/%d) -> %s (dlq_reason=Max retries exceeded)",
-            tx_id,
-            correlation_id,
-            retry_count,
-            DLQ_MAX_RETRIES,
-            DLQ_STREAM,
+            "mensaje_a_dlq",
+            transaction_id=tx_id,
+            correlation_id=correlation_id,
+            reintentos_agotados=f"{retry_count}/{DLQ_MAX_RETRIES}",
+            stream=DLQ_STREAM,
+            dlq_reason="Max retries exceeded",
         )
         return True  # XACK del original
 
@@ -267,7 +320,11 @@ class AgentAction:
         await self.ensure_group()
 
         log.info(
-            "Action arrancado: stream=%s grupo=%s dlq=%s db=%s", STREAM, GROUP, DLQ_STREAM, CMD_DB_URL
+            "action_arrancado",
+            stream=STREAM,
+            grupo=GROUP,
+            dlq=DLQ_STREAM,
+            db=CMD_DB_URL,
         )
         while not self.stop.is_set():
             # Publicar heartbeat para que el dashboard sepa que el agente vive.
@@ -281,14 +338,22 @@ class AgentAction:
                 )
             except ResponseError as exc:
                 if "NOGROUP" in str(exc):
-                    log.warning("Consumer group no existe; recreando...")
+                    log.warning("consumer_group_no_existe_recreando")
                     await self.ensure_group()
                     continue
-                log.error("Redis no disponible en XREADGROUP: %s; reintento en 2s", exc)
+                log.error(
+                    "redis_no_disponible_xreadgroup",
+                    error=str(exc),
+                    reintento_s=2,
+                )
                 await asyncio.sleep(2)
                 continue
             except (RedisError, OSError) as exc:
-                log.error("Redis no disponible en XREADGROUP: %s; reintento en 2s", exc)
+                log.error(
+                    "redis_no_disponible_xreadgroup",
+                    error=str(exc),
+                    reintento_s=2,
+                )
                 await asyncio.sleep(2)
                 continue
 
@@ -297,31 +362,40 @@ class AgentAction:
                 try:
                     await self._replay_pending()
                 except (RedisError, OSError) as exc:
-                    log.error("Redis no disponible reintentando pendientes: %s", exc)
+                    log.error(
+                        "redis_no_disponible_reintentando_pendientes",
+                        error=str(exc),
+                    )
                     await asyncio.sleep(2)
                 continue
 
             for msg_id, fields in messages:
-                try:
-                    ok = await self.process_message(msg_id, fields)
-                except Exception as exc:
-                    log.error(
-                        "Fallo procesando %s (%s: %s) -> reintento/DLQ",
-                        msg_id,
-                        type(exc).__name__,
-                        exc,
-                    )
-                    ok = await self.handle_retry_or_dlq(msg_id, fields, exc)
-                # XACK siempre (éxito, reintento o DLQ): nunca deja mensaje atascado.
-                if ok:
+                # Activa el contexto de traza del mensaje antes de procesarlo.
+                with extract_trace_context(fields):
                     try:
-                        await self.redis.xack(STREAM, GROUP, msg_id)
-                    except (RedisError, OSError) as exc:
-                        log.error("No se pudo XACK %s: %s", msg_id, exc)
+                        ok = await self.process_message(msg_id, fields)
+                    except Exception as exc:
+                        log.error(
+                            "fallo_procesando_reintento_dlq",
+                            message_id=msg_id,
+                            error_type=type(exc).__name__,
+                            error=str(exc),
+                        )
+                        ok = await self.handle_retry_or_dlq(msg_id, fields, exc)
+                    # XACK siempre (éxito, reintento o DLQ): nunca deja mensaje atascado.
+                    if ok:
+                        try:
+                            await self.redis.xack(STREAM, GROUP, msg_id)
+                        except (RedisError, OSError) as exc:
+                            log.error(
+                                "no_se_pudo_xack",
+                                message_id=msg_id,
+                                error=str(exc),
+                            )
 
         await self.redis.aclose()
         await self.pool.close()
-        log.info("Action detenido.")
+        log.info("action_detenido")
 
 
 async def main() -> None:
