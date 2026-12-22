@@ -1,0 +1,11 @@
+# Configuración de Prometheus (Nivel 4, Paso 2).
+# Hace scrape a las métricas expuestas por el OpenTelemetry Collector en el
+# puerto 9464 (formato Prometheus).
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: "otel-collector"
+    static_configs:
+      - targets: ["otel-collector:9464"]

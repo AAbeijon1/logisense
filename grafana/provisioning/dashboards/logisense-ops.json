@@ -1,0 +1,128 @@
+{
+  "id": null,
+  "uid": "logisense-ops",
+  "title": "LogiSense - MLOps & Resiliencia",
+  "timezone": "browser",
+  "schemaVersion": 38,
+  "version": 1,
+  "refresh": "10s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Costo Total Estimado (USD)",
+      "gridPos": {"x": 0, "y": 0, "w": 6, "h": 4},
+      "datasource": "Prometheus",
+      "targets": [
+        {
+          "expr": "sum(logisense_llm_cost_usd)",
+          "refId": "A",
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "decimals": 6,
+          "color": {"mode": "thresholds"},
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {"color": "green", "value": null},
+              {"color": "orange", "value": 0.001},
+              {"color": "red", "value": 0.01}
+            ]
+          }
+        }
+      },
+      "options": {
+        "reduceOptions": {"values": false, "calcs": ["last"], "fields": ""},
+        "orientation": "auto",
+        "textMode": "value_and_name"
+      }
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Tokens por Minuto por Modelo",
+      "gridPos": {"x": 6, "y": 0, "w": 12, "h": 8},
+      "datasource": "Prometheus",
+      "targets": [
+        {
+          "expr": "sum(rate(logisense_llm_tokens_total[1m])) by (model)",
+          "refId": "A",
+          "legendFormat": "{{model}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 2
+        }
+      },
+      "options": {
+        "legend": {"show": true, "mode": "list"},
+        "tooltip": {"mode": "single"}
+      }
+    },
+    {
+      "id": 3,
+      "type": "gauge",
+      "title": "Tasa de Éxito de Remediación",
+      "gridPos": {"x": 0, "y": 4, "w": 6, "h": 4},
+      "datasource": "Prometheus",
+      "targets": [
+        {
+          "expr": "logisense_remediation_success_messages_total",
+          "refId": "A",
+          "instant": true
+        },
+        {
+          "expr": "logisense_remediation_failed_messages_total",
+          "refId": "B",
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "decimals": 1,
+          "min": 0,
+          "max": 100,
+          "color": {"mode": "thresholds"},
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {"color": "red", "value": null},
+              {"color": "orange", "value": 70},
+              {"color": "green", "value": 90}
+            ]
+          }
+        },
+        "overrides": [
+          {"matcher": {"id": "byName", "options": "logisense_remediation_failed_messages_total"}, "properties": [{"id": "color", "value": {"fixedColor": "red"}}]},
+          {"matcher": {"id": "byName", "options": "logisense_remediation_success_messages_total"}, "properties": [{"id": "color", "value": {"fixedColor": "green"}}]}
+        ]
+      },
+      "options": {
+        "reduceOptions": {"calcs": ["last"], "fields": "/^logisense_remediation_success_messages_total$/"},
+        "orientation": "horizontal",
+        "showThresholdLabels": true,
+        "showThresholdMarkers": true
+      }
+    },
+    {
+      "id": 4,
+      "type": "text",
+      "title": "Trazas Jaeger",
+      "gridPos": {"x": 12, "y": 8, "w": 12, "h": 4},
+      "datasource": "Jaeger",
+      "options": {
+        "content": "<h3>Explorar trazas en Jaeger</h3><p>Consultá las trazas distribuidas generadas por el pipeline LogiSense:</p><p><a href=\"http://localhost:16686\" target=\"_blank\" style=\"color: #f47c20; font-weight: bold;\">🔗 Abrir UI de Jaeger (http://localhost:16686)</a></p><p>Buscar por serviceName: <code>agent-analyst</code>, <code>agent-remediator</code>, <code>ingest</code> o <code>agent-router</code>.</p><p>Filtrar por atributo GenAI: <code>gen_ai.system</code>, <code>gen_ai.request.model</code>.</p>"
+      }
+    }
+  ],
+  "templating": {"list": []},
+  "annotations": {"list": []},
+  "links": []
+}
