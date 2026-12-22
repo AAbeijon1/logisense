@@ -55,19 +55,25 @@ graph TD
 
 ### Data flow
 
+1. **POS simulator** sends a transaction via `POST /ingest` to the FastAPI ingest API.
+2. The API validates the payload and **XADD**s the event to Redis Streams (`transactions:raw`).
+3. The **Consumer Worker** reads with `XREADGROUP`, persists the command idempotently to the Command DB, runs the deterministic anomaly rule, and requests an AI insight from OpenRouter (optional, non-blocking).
+4. The **Projection Worker** polls the Command DB by watermark and upserts denormalized aggregates into the Query DB.
+5. **Streamlit** and **Metabase** read only from the Query DB for dashboards and BI.
+
+---
+
 ## Architecture Diagram
 
 ![Arquitectura LogiSense](Arquitectura_LogiSense_-_Slide_1.png)
 
 ![Arquitectura y Stack Tecnológico](Arquitectura_y_stack_tecnológico.png)
 
+### Diagramas adicionales (Nivel 2)
 
+![Arquitectura y Stack de Software](Arquitectura_y_Stack_de_Software.png)
 
-1. **POS simulator** sends a transaction via `POST /ingest` to the FastAPI ingest API.
-2. The API validates the payload and **XADD**s the event to Redis Streams (`transactions:raw`).
-3. The **Consumer Worker** reads with `XREADGROUP`, persists the command idempotently to the Command DB, runs the deterministic anomaly rule, and requests an AI insight from OpenRouter (optional, non-blocking).
-4. The **Projection Worker** polls the Command DB by watermark and upserts denormalized aggregates into the Query DB.
-5. **Streamlit** and **Metabase** read only from the Query DB for dashboards and BI.
+![LogiSense Blueprint Arquitectónico](LogiSense_Blueprint_Arquitectónico_-_Slide_1.png)
 
 ---
 
@@ -80,7 +86,9 @@ graph TD
 | **Watermarking** | Projection worker resumes after a crash without missing or duplicating events. | Polling latency (5s default) instead of push-based notifications. |
 | **Idempotency (`ON CONFLICT`)** | Reprocessing the same stream event never creates duplicate commands. | Slightly more complex insert logic; depends on a unique constraint. |
 | **Eventual Consistency** | Read models may lag behind writes by seconds. | Dashboard may show stale data for a few polling cycles. |
-| **AI in the edge (OpenRouter)** | Natural-language anomaly insights without blocking the data pipeline. | If OpenRouter is unreachable, `anomaly_insight` is `NULL` and the pipeline continues. |---
+| **AI in the edge (OpenRouter)** | Natural-language anomaly insights without blocking the data pipeline. | If OpenRouter is unreachable, `anomaly_insight` is `NULL` and the pipeline continues. |
+
+---
 
 ## Nivel 2 — Circuit Breaker Distribuido + Observabilidad + Centro de Resiliencia
 
@@ -121,17 +129,194 @@ Tres secciones:
 | `test_distributed_cb_e2e.py` | 3 workers, thundering herd, 1 ganador SET NX |
 | `test_frontend_observability_e2e.py` | Degradación y recuperación desde el dashboard |
 
+---
 
+## Nivel 3 — Multi-agente, DLQ, Auto-remediación y Observabilidad de Operaciones
 
-### Diagramas de arquitectura (Nivel 2)
+`v3.0.0` transforma el pipeline CQRS en una arquitectura multi-agente con enrutamiento dinámico, dead letter queue y auto-remediación autónoma.
 
-![Arquitectura y Stack de Software](Arquitectura_y_Stack_de_Software.png)
+### Servicios de Agente (Nivel 3)
 
-![LogiSense Blueprint Arquitectónico](LogiSense_Blueprint_Arquitectónico_-_Slide_1.png)
+| Servicio | Responsabilidad | Stream Entrada | Stream Salida |
+|---|---|---|---|
+| **agent-router** | Valida esquema, decide local (Ollama) vs cloud (OpenRouter) vía CB | `transactions:raw` | `transactions:enrichment` |
+| **agent-analyst** | Ejecuta LLM (Ollama local u OpenRouter cloud), aplica CB de IA | `transactions:enrichment` | `transactions:action` |
+| **agent-action** | Persiste idempotentemente en Command DB (`ON CONFLICT`) | `transactions:action` | (PostgreSQL) |
+| **agent-remediator** | Repara mensajes envenenados de la DLQ con fallback heurístico | `transactions:dlq` | `transactions:raw` / `transactions:dlq-final` |
 
-#
+### Circuit Breaker dedicado a IA (`cb:state:openrouter`)
+
+El enrutador de IA tiene su propio Circuit Breaker con estados CLOSED/OPEN/HALF_OPEN almacenados en Redis. Cuando OpenRouter falla, el CB se abre y las transacciones complejas se desvían automáticamente a Ollama local. Fast-fail inmediato sin llamada de red.
+
+### Dead Letter Queue (DLQ) y Auto-remediación
+
+Los mensajes que fallan 3 veces se aíslan en `transactions:dlq`. El `agent-remediator` intenta repararlos usando OpenRouter con un prompt de reparación. Si tiene éxito, reinyecta en `transactions:raw` con `x-remediated=true`. Si agota los intentos (2), publica en `transactions:dlq-final` para alerta humana.
+
+### Métricas y Heartbeats (Observabilidad de Operaciones)
+
+Cada agente publica métricas atómicas en Redis:
+- `metrics:routing:cloud` / `metrics:routing:local` — tráfico por destino
+- `metrics:remediation:success` / `metrics:remediation:failed` — auto-remediación
+- `agent:heartbeat:router|analyst|action|remediator` — salud del agente (TTL 30s)
+
+El dashboard Streamlit muestra una pestaña "📊 Operaciones Nivel 3" con 4 paneles: estado de agentes, enrutamiento dinámico, auto-remediación y salud de colas.
+
+### Tests E2E Nivel 3 (4 tests, todos ✅)
+
+| Test | Qué verifica |
+|---|---|
+| `test_e2e_level3.py` | Routing dinámico: local (Ollama) vs cloud (OpenRouter), CB se abre tras fallos |
+| `test_e2e_level3_step2.py` | DLQ: reintentos, poison pill aislado en DLQ |
+| `test_e2e_level3_step3.py` | Self-healing: remediator cura mensajes envenenados |
+| `test_dashboard_level3.py` | Dashboard: métricas, heartbeats, DLQ, remediación |
+
+---
+
+## Roadmap actualizado
+
+- **Nivel 1** ✅ — CQRS base publicado (`v1.0.0`)
+- **Nivel 2** ✅ — Circuit Breaker + Observabilidad + Resiliencia (`v2.0.0`)
+- **Nivel 3** ✅ — Multi-agent dynamic routing + DLQ + Self-healing + Observabilidad (`v3.0.0`)
+- **Nivel 4** 🔮 — MLOps, observabilidad (OpenTelemetry, tracing), alerting
+- **Nivel 5** 🔮 — Multi-tenant, edge deployment, auto-scaling
+
+---
+
+## Tech Stack
+
+| Layer | Technology | Purpose |
+|---|---|---|
+| **Ingestion** | FastAPI, Pydantic | HTTP API that validates and publishes POS transactions. |
+| **Streaming** | Redis Streams + Consumer Groups | Durable event bus with replay and group-based consumption. |
+| **Persistence (Write)** | PostgreSQL 15 (`logisense_cmd`) | Command database; source of truth for domain state. |
+| **Persistence (Read)** | PostgreSQL 15 (`logisense_qry`) | Query database; denormalized aggregates for dashboards. |
+| **AI / LLM** | OpenRouter (`qwen-2.5-72b-instruct`) | Optional anomaly insights; deterministic rule is the source of truth. |
+| **Visualization** | Streamlit, Metabase | Read-only operational dashboard and BI exploration. |
+| **Orchestration** | Docker Compose (9+ services) | Local development and single-node deployment. |
+
+---
+
+## Getting Started
+
+```bash
+# 1. Copy environment template
+cp .env.example .env
+# Windows: Copy-Item .env.example .env
+
+# 2. Start all services
+docker compose up -d --build
+
+# 3. Apply SQL initialization (order matters)
+#    The docker-entrypoint-initdb.d mounts handle this automatically on first start.
+#    For manual application:
+#      psql -h localhost -p 5434 -U logisense -d logisense_cmd -f scripts/init_cmd_db.sql
+#      psql -h localhost -p 5434 -U logisense -d logisense_cmd -f scripts/alter_cmd_db.sql
+#      psql -h localhost -p 5433 -U logisense -d logisense_qry -f scripts/init_qry_db.sql
+
+# 4. Run end-to-end validation
+docker compose run --rm validation
+```
+
+> **Port note:** If you have a local PostgreSQL on port 5432, set `CMD_DB_HOST_PORT=5434` in `.env` (or stop the local PG). The internal container port remains 5432.
+
+---
+
+## Project Structure
+
+```
+logisense/
+├── .dockerignore
+├── .env.example
+├── .gitignore
+├── LICENSE
+├── README.md
+├── bootstrap.ps1
+├── bootstrap.sh
+├── docker-compose.yml
+├── requirements-dev.txt
+├── docs/
+│   ├── adr/
+│   │   ├── ADR-001-cqrs.md
+│   │   ├── ADR-002-redis-streams.md
+│   │   ├── ADR-003-watermarking.md
+│   │   ├── ADR-004-idempotency.md
+│   │   └── ADR-005-deterministic-ai.md
+│   └── wiki/
+│       ├── Home.md
+│       ├── Architecture.md
+│       ├── CQRS-Pattern.md
+│       ├── Event-Streaming.md
+│       ├── Data-Resilience.md
+│       ├── AI-Integration.md
+│       ├── Operations.md
+│       ├── Roadmap.md
+│       ├── Nivel-2.md
+│       ├── Circuit-Breaker.md
+│       ├── Observability.md
+│       └── Resilience-Center.md
+├── scripts/
+│   ├── Dockerfile.validation
+│   ├── alter_cmd_db.sql
+│   ├── init_cmd_db.sql
+│   ├── init_db.sql
+│   ├── init_qry_db.sql
+│   ├── test_circuit_breaker_e2e.py
+│   ├── test_distributed_cb_e2e.py
+│   ├── test_dashboard_level3.py
+│   ├── test_e2e_level3.py
+│   ├── test_e2e_level3_step2.py
+│   ├── test_e2e_level3_step3.py
+│   ├── test_frontend_observability_e2e.py
+│   ├── test_observability_e2e.py
+│   └── validate_e2e.py
+├── services/
+│   ├── ingest/
+    │   ├── .dockerignore
+    │   ├── Dockerfile
+    │   ├── main.py
+    │   └── requirements.txt
+    ├── workers/
+    │   ├── .dockerignore
+    │   ├── circuit_breaker.py
+    │   ├── Dockerfile
+    │   ├── main.py
+    │   └── requirements.txt
+    ├── projection/
+    │   ├── .dockerignore
+    │   ├── Dockerfile
+    │   ├── main.py
+    │   └── requirements.txt
+    ├── dashboard/
+    │   ├── .dockerignore
+    │   ├── Dockerfile
+    │   ├── app.py
+    │   ├── requirements.txt
+    │   └── .streamlit/
+    │       └── config.toml
+    ├── agent-router/
+    │   ├── .dockerignore
+    │   ├── Dockerfile
+    │   ├── agent-router.py
+    │   └── requirements.txt
+    ├── agent-analyst/
+    │   ├── .dockerignore
+    │   ├── Dockerfile
+    │   ├── agent-analyst.py
+    │   └── requirements.txt
+    ├── agent-action/
+    │   ├── .dockerignore
+    │   ├── Dockerfile
+    │   ├── agent-action.py
+    │   └── requirements.txt
+    └── agent-remediator/
+        ├── .dockerignore
+        ├── Dockerfile
+        ├── agent-remediator.py
+        └── requirements.txt
+```
+
 ---
 
 ## License
 
-MIT © 2026 AAbeijon1. See [LICENSE](./LICENSE) for details.
+MIT © 2026 AAbeijon1. See [`LICENSE`](./LICENSE) for details.
