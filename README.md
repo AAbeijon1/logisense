@@ -8,6 +8,7 @@
 [![CQRS](https://img.shields.io/badge/Pattern-CQRS-orange.svg)](https://martinfowler.com/bliki/CQRS.html)
 [![Event-Driven](https://img.shields.io/badge/Style-Event--Driven-purple.svg)](https://www.enterpriseintegrationpatterns.com/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
+[![Nivel 2: Resiliency](https://img.shields.io/badge/Nivel-2%3A%20Resiliency-blue.svg)](https://github.com/AAbeijon1/logisense/releases/tag/v2.0.0)
 
 Event-driven CQRS system for autonomous retail replenishment with real-time anomaly detection. POS transactions are ingested through a FastAPI API, published to Redis Streams, persisted to a Command database with AI-powered anomaly detection, then projected to a Query database for read-optimized consumption via Streamlit and Metabase.
 
@@ -78,7 +79,56 @@ graph TD
 | **Watermarking** | Projection worker resumes after a crash without missing or duplicating events. | Polling latency (5s default) instead of push-based notifications. |
 | **Idempotency (`ON CONFLICT`)** | Reprocessing the same stream event never creates duplicate commands. | Slightly more complex insert logic; depends on a unique constraint. |
 | **Eventual Consistency** | Read models may lag behind writes by seconds. | Dashboard may show stale data for a few polling cycles. |
-| **AI in the edge (OpenRouter)** | Natural-language anomaly insights without blocking the data pipeline. | If OpenRouter is unreachable, `anomaly_insight` is `NULL` and the pipeline continues. |
+| **AI in the edge (OpenRouter)** | Natural-language anomaly insights without blocking the data pipeline. | If OpenRouter is unreachable, `anomaly_insight` is `NULL` and the pipeline continues. |---
+
+## Nivel 2 — Circuit Breaker Distribuido + Observabilidad + Centro de Resiliencia
+
+`v2.0.0` añade resiliencia operativa al pipeline CQRS para que ninguna caída de dependencia externa bloquee el procesamiento de POS.
+
+### Circuit Breaker distribuido (OpenRouter)
+
+El **Consumer Worker** protege las llamadas a OpenRouter con un Circuit Breaker de tres estados (`CLOSED` / `OPEN` / `HALF_OPEN`) cuyo estado vive **100% en Redis** (claves atómicas `cb:state` y `cb:failures`). Esto permite que **3 réplicas de worker** compartan el mismo circuito sin thundering herd.
+
+| Estado | Comportamiento |
+|---|---|
+| `CLOSED` | Llamadas normales; los fallos se cuentan en `cb:failures`. |
+| `OPEN` | Fast-fail inmediato, sin llamada de red. TTL de `CB_RECOVERY_TIMEOUT`. |
+| `HALF_OPEN` | Un solo worker (ganador de `SET NX`) ejecuta la llamada de prueba; los demás usan fallback. |
+
+Si OpenRouter cae, el circuito se abre, las llamadas fallan rápido (`<1s`) y `anomaly_insight` se guarda como `NULL` — **el pipeline nunca se detiene**. `XACK` siempre se ejecuta.
+
+### Observabilidad
+
+El estado del circuito se publica en Redis (`logisense:health:circuit_breaker`) solo al cambiar de estado. El dashboard Streamlit lo lee con `@st.cache_data(ttl=3)` y muestra:
+- Badge global: 🟢 CLOSED / 🟡 HALF_OPEN / 🔴 OPEN
+- Fallos consecutivos, worker activo, última transición
+- Transacciones en modo degradado (últimos 5 min)
+
+### Centro de Resiliencia (pestaña #5 del dashboard)
+
+Tres secciones:
+1. **Estado Global** — badge visual grande + meta cards de estado del CB
+2. **Evidencia de Función** — contador de transacciones degradadas + tabla de últimas 3 con fallback
+3. **Visualización del Clúster** — 3 réplicas de worker compartiendo el mismo estado de Circuit Breaker
+
+### Tests E2E (4 tests, todos ✅)
+
+| Test | Qué verifica |
+|---|---|
+| `test_circuit_breaker_e2e.py` | CLOSED → OPEN → HALF_OPEN → CLOSED, XACK siempre |
+| `test_observability_e2e.py` | Publicación en Redis, lectura desde Streamlit |
+| `test_distributed_cb_e2e.py` | 3 workers, thundering herd, 1 ganador SET NX |
+| `test_frontend_observability_e2e.py` | Degradación y recuperación desde el dashboard |
+
+### Roadmap actualizado
+
+- **Nivel 1** ✅ — CQRS base publicado (`v1.0.0`)
+- **Nivel 2** ✅ — Circuit Breaker + Observabilidad + Resiliencia (`v2.0.0`)
+- **Nivel 3** 🔮 — Multi-agent orchestration, distributed workers, sharding
+- **Nivel 4** 🔮 — MLOps, observabilidad (OpenTelemetry, tracing), alerting
+- **Nivel 5** 🔮 — Multi-tenant, edge deployment, auto-scaling
+
+
 
 ---
 
@@ -156,29 +206,34 @@ logisense/
 │   ├── init_cmd_db.sql
 │   ├── init_db.sql
 │   ├── init_qry_db.sql
+│   ├── test_circuit_breaker_e2e.py
+│   ├── test_distributed_cb_e2e.py
+│   ├── test_frontend_observability_e2e.py
+│   ├── test_observability_e2e.py
 │   └── validate_e2e.py
-└── services/
-    ├── ingest/
-    │   ├── .dockerignore
-    │   ├── Dockerfile
-    │   ├── main.py
-    │   └── requirements.txt
-    ├── workers/
-    │   ├── .dockerignore
-    │   ├── Dockerfile
-    │   ├── main.py
-    │   └── requirements.txt
-    ├── projection/
-    │   ├── .dockerignore
-    │   ├── Dockerfile
-    │   ├── main.py
-    │   └── requirements.txt
-    └── dashboard/
-        ├── .dockerignore
-        ├── Dockerfile
-        ├── app.py
-        ├── requirements.txt
-        └── .streamlit/
+├── services/
+│   ├── ingest/
+│   │   ├── .dockerignore
+│   │   ├── Dockerfile
+│   │   ├── main.py
+│   │   └── requirements.txt
+│   ├── workers/
+│   │   ├── .dockerignore
+│   │   ├── circuit_breaker.py
+│   │   ├── Dockerfile
+│   │   ├── main.py
+│   │   └── requirements.txt
+│   ├── projection/
+│   │   ├── .dockerignore
+│   │   ├── Dockerfile
+│   │   ├── main.py
+│   │   └── requirements.txt
+│   └── dashboard/
+│       ├── .dockerignore
+│       ├── Dockerfile
+│       ├── app.py
+│       ├── requirements.txt
+│       └── .streamlit/
             └── config.toml
 ```
 
