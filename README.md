@@ -10,6 +10,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 [![Nivel 2: Resiliency](https://img.shields.io/badge/Nivel-2%3A%20Resiliency-blue.svg)](https://github.com/AAbeijon1/logisense/releases/tag/v2.0.0)
 [![Nivel 3: Multi-Agent](https://img.shields.io/badge/Nivel-3%3A%20Multi--Agent-green.svg)](https://github.com/AAbeijon1/logisense/releases/tag/v3.0.0)
+[![Nivel 4: MLOps](https://img.shields.io/badge/Nivel-4%3A%20MLOps-purple.svg)](https://github.com/AAbeijon1/logisense/releases/tag/v4.0.0)
 
 Event-driven CQRS system for autonomous retail replenishment with real-time anomaly detection. POS transactions are ingested through a FastAPI API, published to Redis Streams, persisted to a Command database with AI-powered anomaly detection, then projected to a Query database for read-optimized consumption via Streamlit and Metabase.
 
@@ -185,9 +186,53 @@ El dashboard Streamlit muestra una pestaña "📊 Operaciones Nivel 3" con 4 pan
 - **Nivel 1** ✅ — CQRS base publicado (`v1.0.0`)
 - **Nivel 2** ✅ — Circuit Breaker + Observabilidad + Resiliencia (`v2.0.0`)
 - **Nivel 3** ✅ — Multi-agent dynamic routing + DLQ + Self-healing + Observabilidad (`v3.0.0`)
-- **Nivel 4** 🔮 — MLOps, observabilidad (OpenTelemetry, tracing), alerting
+- **Nivel 4** ✅ — MLOps, observabilidad (OpenTelemetry, tracing, Prometheus, Grafana, Jaeger) + alerting (`v4.0.0`)
 - **Nivel 5** 🔮 — Multi-tenant, edge deployment, auto-scaling
 
+
+## Nivel 4 — Observabilidad MLOps: OpenTelemetry + Prometheus + Grafana
+
+`v4.0.0` añade observabilidad de nivel producción al pipeline multi-agente: trazabilidad distribuida end-to-end, métricas de GenAI (tokens, costo, latencia) y dashboard de operaciones MLOps.
+
+### Trazabilidad Distribuida (OpenTelemetry)
+
+Cada servicio instrumenta sus llamadas con OpenTelemetry: traces propagados mediante `traceparent` en cada evento de Redis Streams, spans semánticos (`ingest.publish`, `router.process`, `analyst.process`, `remediator.process`, `action.process`) y logs estructurados JSON con `trace_id`/`span_id` correlacionados.
+
+| Componente | Tecnología | Puerto |
+|---|---|---|
+| **OpenTelemetry Collector** | `otel/opentelemetry-collector-contrib` | 4317 (OTLP gRPC) |
+| **Jaeger** | `jaegertracing/all-in-one` | 16686 (UI de traces) |
+
+Cada agente inicializa `TracerProvider` + `MeterProvider`, exporta por OTLP al collector, y inyecta el contexto de traza en cada `xadd` de Redis Streams. Un `trace_id` único recorre todo el flujo: ingest → router → analyst → action → (opcional) remediator.
+
+### Métricas GenAI + Prometheus
+
+Cada agente expone contadores OTel convertidos a Prometheus:
+- `logisense_llm_tokens_total` — tokens de entrada/salida por modelo
+- `logisense_llm_cost_usd` — costo estimado en USD por llamada LLM
+- `logisense_remediation_success_total` / `logisense_remediation_failed_total` — auto-remediación
+
+Prometheus hace scrape al OTel Collector cada 5s y expone las métricas en el puerto 9090.
+
+### Dashboard Grafana de MLOps
+
+Grafana (puerto 3001) con el dashboard `logisense-ops` y 4 paneles:
+1. **Costo Total Estimado (USD)** — `sum(logisense_llm_cost_usd)`
+2. **Tokens por Minuto por Modelo** — `sum(rate(logisense_llm_tokens_total[1m])) by (model)`
+3. **Tasa de Éxito de Remediación** — contadores de éxito vs fallo
+4. **Trazas Jaeger** — enlace dinámico a `http://localhost:16686`
+
+Datosources provisionados: Prometheus (http://prometheus:9090) y Jaeger (http://jaeger:16686).
+
+### Tests E2E Nivel 4 (todos ✅)
+
+| Test | Qué verifica |
+|---|---|
+| `test_e2e_level3.py` | Trazabilidad distribuida: 12 transacciones, 6 spans encadenados, Jaeger API |
+| `test_e2e_level3_step2.py` | Métricas GenAI: tokens, costo, span gen_ai.client con finish_reason |
+| `test_dashboard_level3.py` | Dashboard Grafana: 4 paneles, 4/4 heartbeats, DLQ/DLQ-Final |
+
+---
 ---
 
 ## Tech Stack
@@ -200,7 +245,8 @@ El dashboard Streamlit muestra una pestaña "📊 Operaciones Nivel 3" con 4 pan
 | **Persistence (Read)** | PostgreSQL 15 (`logisense_qry`) | Query database; denormalized aggregates for dashboards. |
 | **AI / LLM** | OpenRouter (`qwen-2.5-72b-instruct`) | Optional anomaly insights; deterministic rule is the source of truth. |
 | **Visualization** | Streamlit, Metabase | Read-only operational dashboard and BI exploration. |
-| **Orchestration** | Docker Compose (9+ services) | Local development and single-node deployment. |
+| **Orchestration** | Docker Compose (12+ services) | Local development and single-node deployment. |
+| **Observability** | OpenTelemetry, Jaeger, Prometheus, Grafana | Distributed tracing, GenAI metrics, MLOps dashboard. |
 
 ---
 
