@@ -84,8 +84,8 @@ llm_cost_usd = meter.create_counter(
 INSERT_SQL = """
 INSERT INTO transactions
     (transaction_id, store_id, product_id, quantity, unit_price, "timestamp",
-     processed_at, anomaly_insight)
-VALUES ($1, $2, $3, $4, $5, $6, NOW(), $7)
+     processed_at, anomaly_insight, source_node_id)
+VALUES ($1, $2, $3, $4, $5, $6, NOW(), $7, $8)
 ON CONFLICT (transaction_id) DO NOTHING
 """
 
@@ -197,6 +197,7 @@ class AgentAction:
                     unit_price,
                     occurred_at,
                     fields.get("insight") or None,
+                    fields.get("source_node_id") or None,
                 )
             log.info(
                 "transaccion_persistida",

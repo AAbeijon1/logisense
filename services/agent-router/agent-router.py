@@ -241,6 +241,7 @@ class AgentRouter:
                 "remediation_count": fields.get("remediation_count", "0"),
                 "source_stream": STREAM_IN,
                 "source_id": msg_id,
+                "source_node_id": fields.get("source_node_id", "central"),
             }
 
             assert self.redis is not None

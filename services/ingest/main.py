@@ -25,7 +25,7 @@ from typing import Annotated, Literal
 
 import structlog
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Request, status
+from fastapi import FastAPI, Header, HTTPException, Request, status
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, UUID4, field_validator
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
@@ -145,15 +145,26 @@ async def health() -> dict[str, str]:
     summary="Publica una transacción en el stream transactions:raw",
     responses={503: {"description": "Redis no disponible"}},
 )
-async def ingest_transaction(payload: TransactionCreate, request: Request) -> TransactionAccepted:
-    """Valida el comando y lo publica en Redis Streams (no toca PostgreSQL)."""
+async def ingest_transaction(
+    payload: TransactionCreate,
+    request: Request,
+    x_source_node_id: str | None = Header(None, alias="X-Source-Node-ID"),
+) -> TransactionAccepted:
+    """Valida el comando y lo publica en Redis Streams (no toca PostgreSQL).
+
+    Acepta la cabecera opcional X-Source-Node-ID para rastrear el nodo edge
+    origen de la transacción (Nivel 5, Paso 3).
+    """
     event = payload.model_dump(mode="json")
+    source_node_id = x_source_node_id or "central"
+    event["source_node_id"] = source_node_id
     redis: Redis = request.app.state.redis
 
     with tracer.start_as_current_span("ingest.publish") as span:
         span.set_attribute("messaging.stream", TRANSACTIONS_STREAM)
         span.set_attribute("transaction.id", str(payload.transaction_id))
         span.set_attribute("messaging.operation", "publish")
+        span.set_attribute("source.node.id", source_node_id)
         try:
             # Inyecta traceparent del span actual para continuar la traza en
             # el servicio consumidor (router / worker).

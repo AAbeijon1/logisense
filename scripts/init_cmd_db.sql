@@ -21,7 +21,9 @@ CREATE TABLE IF NOT EXISTS transactions (
     -- Instante de la transacción en el origen (ISO 8601, normalizado a UTC).
     "timestamp"    TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
     -- Lo rellena el worker al aplicar el evento; el DEFAULT cubre inserciones directas.
-    processed_at   TIMESTAMP    DEFAULT NOW()
+    processed_at   TIMESTAMP    DEFAULT NOW(),
+    -- Nivel 5, Paso 3: identificador del nodo edge origen (NULL = centro).
+    source_node_id VARCHAR(64)
 );
 
 -- Consultas típicas del worker / auditoría / reconstrucción de proyecciones.

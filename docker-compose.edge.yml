@@ -1,0 +1,49 @@
+# =============================================================================
+# LogiSense - Perfil Edge (Nivel 5, Paso 3)
+#
+# Nodo edge que opera 100% offline con SQLite WAL como cola local, sincronizando
+# asíncronamente con el centro cuando hay conectividad.
+#
+# Levantar independientemente del centro:
+#   docker compose -f docker-compose.edge.yml up -d
+#
+# El edge-api expone el puerto 8001 (para no colisionar con el centro en 8000).
+# Se conecta al centro vía CENTER_URL (default http://fastapi-ingest:8000,
+# accesible porque el edge comparte la red logisense-net con el centro).
+# =============================================================================
+
+name: logisense-edge
+
+services:
+  # ---------------------------------------------------------------------------
+  # API Edge: FastAPI en puerto 8001. Cola local en SQLite WAL.
+  # No depende de Redis ni PostgreSQL.
+  # ---------------------------------------------------------------------------
+  edge-api:
+    build:
+      context: ./services/edge-api
+      dockerfile: Dockerfile
+    container_name: logisense-edge-api
+    environment:
+      SOURCE_NODE_ID: ${SOURCE_NODE_ID:-edge-plant-01}
+      CENTER_URL: ${CENTER_URL:-http://fastapi-ingest:8000}
+      SYNC_INTERVAL_S: ${SYNC_INTERVAL_S:-10}
+      SYNC_BATCH_SIZE: ${SYNC_BATCH_SIZE:-10}
+      EDGE_DB_PATH: /app/edge_queue.sqlite
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    ports:
+      - "8001:8001"
+    volumes:
+      - edge-sqlite-data:/app
+    networks:
+      - logisense-net
+    restart: unless-stopped
+
+networks:
+  logisense-net:
+    name: logisense-net
+    driver: bridge
+    external: true
+
+volumes:
+  edge-sqlite-data:
