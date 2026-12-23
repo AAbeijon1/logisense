@@ -38,6 +38,7 @@ from typing import Any
 import structlog
 import httpx
 from dotenv import load_dotenv
+from opentelemetry.trace import get_current_span
 from openai import AsyncOpenAI
 from pydantic import BaseModel, Field, ValidationError
 from redis.asyncio import Redis
@@ -80,6 +81,7 @@ llm_cost_usd = meter.create_counter(
 REDIS_URL = os.getenv("REDIS_URL", "redis://redis:6379/0")
 STREAM_IN = os.getenv("ENRICHMENT_STREAM", "transactions:enrichment")
 STREAM_OUT = os.getenv("ACTION_STREAM", "transactions:action")
+EVAL_STREAM = os.getenv("EVAL_STREAM", "transactions:eval")
 DLQ_STREAM = os.getenv("DLQ_STREAM", "transactions:dlq")
 GROUP = os.getenv("ANALYST_CONSUMER_GROUP", "analyst-group")
 CONSUMER = os.getenv("ANALYST_CONSUMER_NAME", "agent-analyst-1")
@@ -149,6 +151,12 @@ class AgentAnalyst:
         self.http: httpx.AsyncClient | None = None
         self.openai: AsyncOpenAI | None = None
         self.stop = asyncio.Event()
+        # Mensaje en curso (para graceful shutdown: XACK antes de terminar).
+        self.current_msg_id: str | None = None
+        self.current_fields: dict[str, str] | None = None
+        # Tareas de event forking a transactions:eval (fire-and-forget,
+        # cero impacto en la latencia del flujo principal).
+        self._eval_tasks: set[asyncio.Task[None]] = set()
 
     async def connect_redis(self) -> Redis:
         while not self.stop.is_set():
@@ -255,7 +263,11 @@ class AgentAnalyst:
         data = resp.json()
         text = data.get("response", "") or ""
         insight = " ".join(text.replace('"', " ").replace("\n", " ").split())[:280]
-        return {"insight": insight or None, "usage_raw": data}
+        return {
+            "insight": insight or None,
+            "raw_text": text,
+            "usage_raw": data,
+        }
 
     async def call_openrouter(self, prompt: str) -> dict[str, Any]:
         """Envía el prompt a OpenRouter y devuelve insight + raw response.
@@ -298,7 +310,11 @@ class AgentAnalyst:
                 "completion_tokens": completion.usage.completion_tokens,
                 "total_tokens": completion.usage.total_tokens,
             }
-        return {"insight": insight, "usage_raw": usage_raw}
+        return {
+            "insight": insight,
+            "raw_text": raw,
+            "usage_raw": usage_raw,
+        }
 
     async def llm_call_with_telemetry(
         self, prompt: str, provider: str, model: str
@@ -481,12 +497,14 @@ class AgentAnalyst:
                 insight: str | None = None
                 error: str | None = None
                 finish_reason: str | None = None
+                llm_response_raw: str | None = None
 
                 if target == "local":
                     result = await self.llm_call_with_telemetry(
                         prompt, "ollama", model
                     )
                     insight = result.get("insight")
+                    llm_response_raw = result.get("raw_text")
                     finish_reason = "stop"
                     log.info(
                         "insight_ollama",
@@ -501,6 +519,7 @@ class AgentAnalyst:
                             prompt, "openrouter", model
                         )
                         insight = result.get("insight")
+                        llm_response_raw = result.get("raw_text")
                         finish_reason = "stop"
                         # Si el circuito estaba en HALF_OPEN y la llamada tuvo éxito, cerrarlo.
                         current = await self.cb_state()
@@ -550,6 +569,24 @@ class AgentAnalyst:
                         # Enviar a DLQ para remediación.
                         return await self.handle_retry_or_dlq(msg_id, fields, exc)
 
+                # --- Event Forking (Nivel 5, Paso 1): publicar en transactions:eval
+                # sin bloquear el flujo principal (fire-and-forget). El trace_id y el
+                # traceparent viajan con el evento para que el agent-evaluator continúe
+                # la misma traza OpenTelemetry hasta PostgreSQL y Jaeger.
+                sc = get_current_span().get_span_context()
+                trace_id = format(sc.trace_id, "032x") if sc.is_valid else ""
+                task = asyncio.create_task(
+                    self._publish_eval(
+                        fields,
+                        fields.get("traceparent", ""),
+                        trace_id,
+                        prompt,
+                        llm_response_raw,
+                    )
+                )
+                self._eval_tasks.add(task)
+                task.add_done_callback(self._eval_tasks.discard)
+
                 out_fields = {
                     "transaction_id": fields.get("transaction_id", ""),
                     "store_id": fields.get("store_id", ""),
@@ -563,6 +600,7 @@ class AgentAnalyst:
                     "x-remediated": fields.get("x-remediated", "false"),
                     "remediation_count": fields.get("remediation_count", "0"),
                     "enrichment_source": source,
+                    "source_node_id": fields.get("source_node_id", "central"),
                     "insight": insight or "",
                     "error": error or "",
                     "enriched_at": datetime.now(timezone.utc).isoformat(),
@@ -583,6 +621,54 @@ class AgentAnalyst:
                     error=str(exc),
                 )
                 return await self.handle_retry_or_dlq(msg_id, fields, exc)
+
+    # ------------------------------------------------------------------ #
+    # Event Forking: transactions:eval (Nivel 5, Paso 1)
+    # ------------------------------------------------------------------ #
+    async def _publish_eval(
+        self,
+        fields: dict[str, str],
+        traceparent: str,
+        trace_id: str,
+        prompt: str,
+        llm_response_raw: str | None,
+    ) -> None:
+        """Publica un evento de auditoría en transactions:eval (fire-and-forget).
+
+        Nunca lanza: un fallo aquí no debe afectar el flujo principal ni el XACK
+        de transactions:action. Propaga el contexto OpenTelemetry (traceparent)
+        para que el agent-evaluator continúe la misma traza hasta PostgreSQL y
+        Jaeger.
+        """
+        try:
+            eval_fields = {
+                "transaction_id": fields.get("transaction_id", ""),
+                "trace_id": trace_id,
+                "original_prompt": prompt or "",
+                "llm_response": llm_response_raw or "",
+            }
+            if traceparent:
+                eval_fields["traceparent"] = traceparent
+
+            assert self.redis is not None
+            # Activa el contexto OTel del evento original y re-inyecta el
+            # traceparent como cabecera del mensaje de salida.
+            with extract_trace_context(eval_fields):
+                eval_fields = inject_trace_context(eval_fields)
+                await self.redis.xadd(EVAL_STREAM, eval_fields, id="*")
+            log.info(
+                "eval_event_publicado",
+                transaction_id=fields.get("transaction_id", ""),
+                trace_id=trace_id,
+                stream=EVAL_STREAM,
+            )
+        except Exception as exc:
+            # No bloqueamos el flujo principal: solo logueamos el fallo del fork.
+            log.error(
+                "eval_fork_fallo",
+                transaction_id=fields.get("transaction_id", ""),
+                error=str(exc),
+            )
 
     # ------------------------------------------------------------------ #
     # Redis Streams
@@ -616,13 +702,21 @@ class AgentAnalyst:
                     return
 
     # ------------------------------------------------------------------ #
+    # Manejo de señales para graceful shutdown
+    # ------------------------------------------------------------------ #
+    def _request_stop(self) -> None:
+        """Handler de SIGINT/SIGTERM: pide parada ordenada del consumidor."""
+        log.warning("senal_de_parada_recibida", senal="SIGTERM/SIGINT")
+        self.stop.set()
+
+    # ------------------------------------------------------------------ #
     # Bucle principal
     # ------------------------------------------------------------------ #
     async def run(self) -> None:
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM):
             with contextlib.suppress(NotImplementedError):
-                loop.add_signal_handler(sig, self.stop.set)
+                loop.add_signal_handler(sig, self._request_stop)
 
         self.redis = await self.connect_redis()
         self.http = httpx.AsyncClient(timeout=OPENROUTER_TIMEOUT_S)
@@ -637,75 +731,110 @@ class AgentAnalyst:
             ollama=OLLAMA_URL,
             modelo=OPENROUTER_MODEL,
         )
-        while not self.stop.is_set():
-            # Publicar heartbeat para que el dashboard sepa que el agente vive.
-            try:
-                await self.redis.set(HEARTBEAT_ANALYST, "1", ex=HEARTBEAT_TTL_S)
-            except (RedisError, OSError):
-                pass
-            try:
-                entries = await self.redis.xreadgroup(
-                    GROUP, CONSUMER, {STREAM_IN: ">"}, count=1, block=BLOCK_MS
-                )
-            except ResponseError as exc:
-                if "NOGROUP" in str(exc):
-                    log.warning("consumer_group_no_existe_recreando")
-                    await self.ensure_group()
-                    continue
-                log.error(
-                    "redis_no_disponible_xreadgroup",
-                    error=str(exc),
-                    reintento_s=2,
-                )
-                await asyncio.sleep(2)
-                continue
-            except (RedisError, OSError) as exc:
-                log.error(
-                    "redis_no_disponible_xreadgroup",
-                    error=str(exc),
-                    reintento_s=2,
-                )
-                await asyncio.sleep(2)
-                continue
-
-            messages = self._flatten(entries)
-            if not messages:
+        try:
+            while not self.stop.is_set():
+                # Publicar heartbeat para que el dashboard sepa que el agente vive.
                 try:
-                    await self._replay_pending()
-                except (RedisError, OSError) as exc:
+                    await self.redis.set(HEARTBEAT_ANALYST, "1", ex=HEARTBEAT_TTL_S)
+                except (RedisError, OSError):
+                    pass
+                try:
+                    entries = await self.redis.xreadgroup(
+                        GROUP, CONSUMER, {STREAM_IN: ">"}, count=1, block=BLOCK_MS
+                    )
+                except ResponseError as exc:
+                    if "NOGROUP" in str(exc):
+                        log.warning("consumer_group_no_existe_recreando")
+                        await self.ensure_group()
+                        continue
                     log.error(
-                        "redis_no_disponible_reintentando_pendientes",
+                        "redis_no_disponible_xreadgroup",
                         error=str(exc),
+                        reintento_s=2,
                     )
                     await asyncio.sleep(2)
-                continue
+                    continue
+                except (RedisError, OSError) as exc:
+                    log.error(
+                        "redis_no_disponible_xreadgroup",
+                        error=str(exc),
+                        reintento_s=2,
+                    )
+                    await asyncio.sleep(2)
+                    continue
 
-            for msg_id, fields in messages:
-                # Activa el contexto de traza del mensaje antes de procesarlo.
-                with extract_trace_context(fields):
+                messages = self._flatten(entries)
+                if not messages:
+                    # No hay mensajes nuevos: si se pidió parada, no reintentar
+                    # pendientes y salir para permitir el XACK final.
+                    if self.stop.is_set():
+                        break
                     try:
-                        ok = await self.process_message(msg_id, fields)
-                    except Exception as exc:
+                        await self._replay_pending()
+                    except (RedisError, OSError) as exc:
                         log.error(
-                            "fallo_procesando_sin_xack",
-                            message_id=msg_id,
+                            "redis_no_disponible_reintentando_pendientes",
                             error=str(exc),
                         )
-                        ok = False
-                    # XACK siempre (éxito, fallback, reintento o DLQ): nunca deja mensaje atascado.
-                    if ok:
-                        try:
-                            await self.redis.xack(STREAM_IN, GROUP, msg_id)
-                        except (RedisError, OSError) as exc:
-                            log.error(
-                                "no_se_pudo_xack",
-                                message_id=msg_id,
-                                error=str(exc),
-                            )
+                        await asyncio.sleep(2)
+                    continue
 
-        await self.http.aclose()
-        await self.redis.aclose()
-        log.info("analyst_detenido")
+                for msg_id, fields in messages:
+                    if self.stop.is_set():
+                        # Parada pedida: no iniciar un mensaje nuevo. El mensaje
+                        # actual (si queda) se procesará y hará XACK abajo; si no
+                        # hay ninguno, salimos del bucle externo.
+                        break
+                    self.current_msg_id = msg_id
+                    self.current_fields = fields
+                    # Activa el contexto de traza del mensaje antes de procesarlo.
+                    try:
+                        with extract_trace_context(fields):
+                            try:
+                                ok = await self.process_message(msg_id, fields)
+                            except Exception as exc:
+                                log.error(
+                                    "fallo_procesando_sin_xack",
+                                    message_id=msg_id,
+                                    error=str(exc),
+                                )
+                                ok = False
+                            # XACK siempre (éxito, fallback, reintento o DLQ): nunca
+                            # deja mensaje atascado. Se hace antes de salir por parada.
+                            if ok:
+                                try:
+                                    await self.redis.xack(STREAM_IN, GROUP, msg_id)
+                                    log.debug(
+                                        "mensaje_procesado_y_ack",
+                                        message_id=msg_id,
+                                        transaction_id=fields.get("transaction_id", ""),
+                                    )
+                                except (RedisError, OSError) as exc:
+                                    log.error(
+                                        "no_se_pudo_xack",
+                                        message_id=msg_id,
+                                        error=str(exc),
+                                    )
+                    finally:
+                        self.current_msg_id = None
+                        self.current_fields = None
+                    # Tras procesar un mensaje, revisar si se pidió parada.
+                    if self.stop.is_set():
+                        break
+        finally:
+            # Cierre ordenado: liberar recursos. El mensaje en curso (si lo hubo)
+            # ya fue XACKeado arriba; si quedó alguno sin xack por error de Redis,
+            # no se reintentará aquí para no bloquear el apagado más allá del
+            # terminationGracePeriodSeconds.
+            try:
+                await self.http.aclose()
+            except Exception:
+                pass
+            try:
+                await self.redis.aclose()
+            except Exception:
+                pass
+            log.info("analyst_detenido")
 
 
 async def main() -> None:

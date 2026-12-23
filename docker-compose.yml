@@ -160,6 +160,7 @@ services:
       # 10 crea la tabla, 20 agrega anomaly_insight.
       - ./scripts/init_cmd_db.sql:/docker-entrypoint-initdb.d/10_init_cmd_db.sql:ro
       - ./scripts/alter_cmd_db.sql:/docker-entrypoint-initdb.d/20_alter_cmd_db.sql:ro
+      - ./scripts/alter_eval_db.sql:/docker-entrypoint-initdb.d/30_alter_eval_db.sql:ro
       - ./scripts/init_db.sql:/docker-entrypoint-initdb.d/init_db.sql:ro
     networks:
       - logisense-net
@@ -305,6 +306,7 @@ services:
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       ENRICHMENT_STREAM: ${ENRICHMENT_STREAM:-transactions:enrichment}
       ACTION_STREAM: ${ACTION_STREAM:-transactions:action}
+      EVAL_STREAM: ${EVAL_STREAM:-transactions:eval}
       ANALYST_CONSUMER_GROUP: ${ANALYST_CONSUMER_GROUP:-analyst-group}
       ANALYST_CONSUMER_NAME: ${ANALYST_CONSUMER_NAME:-agent-analyst-1}
       STREAM_BLOCK_MS: ${STREAM_BLOCK_MS:-5000}
@@ -327,6 +329,42 @@ services:
         condition: service_healthy
       ollama:
         condition: service_started
+    networks:
+      - logisense-net
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Nivel 5, Paso 1: Agente Evaluador Asíncrono (LLM-as-a-Judge).
+  #
+  # agent-evaluator: consume transactions:eval (consumer group eval_group),
+  # llama a Ollama local (llama3:8b, costo cero), valida la respuesta con
+  # Pydantic y la persiste en llm_evaluations (postgres-cmd). No afecta la
+  # latencia del flujo principal: el evaluador corre en paralelo y el flujo
+  # transactions:main -> action nunca lo espera.
+  # ---------------------------------------------------------------------------
+  agent-evaluator:
+    build:
+      context: ./services/agent-evaluator
+      dockerfile: Dockerfile
+    container_name: logisense-agent-evaluator
+    environment:
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      EVAL_STREAM: ${EVAL_STREAM:-transactions:eval}
+      EVAL_CONSUMER_GROUP: ${EVAL_CONSUMER_GROUP:-eval_group}
+      EVAL_CONSUMER_NAME: ${EVAL_CONSUMER_NAME:-agent-evaluator-1}
+      STREAM_BLOCK_MS: ${STREAM_BLOCK_MS:-5000}
+      OLLAMA_URL: ${OLLAMA_URL:-http://ollama:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3:8b}
+      CMD_DB_URL: ${CMD_DB_URL:-postgresql://logisense:secret@postgres-cmd:5432/logisense_cmd}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4317}
+    depends_on:
+      redis:
+        condition: service_healthy
+      ollama:
+        condition: service_started
+      postgres-cmd:
+        condition: service_healthy
     networks:
       - logisense-net
     restart: unless-stopped
