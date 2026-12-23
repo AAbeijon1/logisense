@@ -11,6 +11,7 @@
 [![Nivel 2: Resiliency](https://img.shields.io/badge/Nivel-2%3A%20Resiliency-blue.svg)](https://github.com/AAbeijon1/logisense/releases/tag/v2.0.0)
 [![Nivel 3: Multi-Agent](https://img.shields.io/badge/Nivel-3%3A%20Multi--Agent-green.svg)](https://github.com/AAbeijon1/logisense/releases/tag/v3.0.0)
 [![Nivel 4: MLOps](https://img.shields.io/badge/Nivel-4%3A%20MLOps-purple.svg)](https://github.com/AAbeijon1/logisense/releases/tag/v4.0.0)
+[![Nivel 5: Edge + Multi-tenant](https://img.shields.io/badge/Nivel-5%3A%20Edge%20%2B%20Multi--tenant-red.svg)](https://github.com/AAbeijon1/logisense/releases/tag/v5.0.0)
 
 Event-driven CQRS system for autonomous retail replenishment with real-time anomaly detection. POS transactions are ingested through a FastAPI API, published to Redis Streams, persisted to a Command database with AI-powered anomaly detection, then projected to a Query database for read-optimized consumption via Streamlit and Metabase.
 
@@ -187,7 +188,7 @@ El dashboard Streamlit muestra una pestaña "📊 Operaciones Nivel 3" con 4 pan
 - **Nivel 2** ✅ — Circuit Breaker + Observabilidad + Resiliencia (`v2.0.0`)
 - **Nivel 3** ✅ — Multi-agent dynamic routing + DLQ + Self-healing + Observabilidad (`v3.0.0`)
 - **Nivel 4** ✅ — MLOps, observabilidad (OpenTelemetry, tracing, Prometheus, Grafana, Jaeger) + alerting (`v4.0.0`)
-- **Nivel 5** 🔮 — Multi-tenant, edge deployment, auto-scaling
+- **Nivel 5** ✅ — LLM-as-a-Judge evaluator, K3s + KEDA auto-scaling, Edge Node store-and-forward (`v5.0.0`)
 
 
 ## Nivel 4 — Observabilidad MLOps: OpenTelemetry + Prometheus + Grafana
@@ -233,6 +234,58 @@ Datosources provisionados: Prometheus (http://prometheus:9090) y Jaeger (http://
 | `test_dashboard_level3.py` | Dashboard Grafana: 4 paneles, 4/4 heartbeats, DLQ/DLQ-Final |
 
 ---
+
+## Nivel 5 — LLM-as-a-Judge, K3s/KEDA Auto-scaling, Edge Node
+
+`v5.0.0` lleva LogiSense a producción edge y gobernanza de IA: evaluación automática de respuestas LLM, orquestación en clúster K3s con auto-scaling KEDA, y nodos edge con store-and-forward 100% offline.
+
+### LLM-as-a-Judge (Agente Evaluador Asíncrono)
+
+Un agente dedicado (`agent-evaluator`) audita la calidad de las respuestas del `agent-analyst` sin afectar la latencia del flujo principal. Cada respuesta se puntúa del 1 al 5 con razonamiento y corrección sugerida, persistida en PostgreSQL (`llm_evaluations`) con trazabilidad completa vía OpenTelemetry.
+
+| Característica | Implementación |
+|---|---|
+| **Juez local** | Ollama llama3:8b (costo cero de auditoría) |
+| **Desacoplado** | Fire-and-forget vía `transactions:eval` (no afecta latencia) |
+| **Salida validada** | Pydantic `EvaluationOutput` (score 1-5, razonamiento, corrección) |
+| **Trazabilidad** | `trace_id` propaga desde ingesta hasta `llm_evaluations` |
+| **Auto-remediación** | Fallo del juez → reintento/DLQ, nunca mensaje atascado |
+
+### K3s + KEDA Auto-scaling (Plataforma)
+
+Migración de Docker Compose a clúster K3s con auto-scaling basado en eventos de Redis Streams mediante KEDA:
+
+| Componente | Tecnología | Propósito |
+|---|---|---|
+| **K3s** | Clúster Kubernetes ligero | Orquestación de contenedores |
+| **KEDA** | Auto-scaling basado en eventos | Scale pods por `pendingEntries` del Consumer Group |
+| **KEDA ScaledObject** | `redis-streams` trigger | `pendingEntriesThreshold="5"`, min 1, max 5 |
+| **Graceful shutdown** | SIGINT/SIGTERM + XACK antes de salir | No perder mensajes en reinicios |
+| **Pre-stop hook** | `sleep 5` + `terminationGracePeriodSeconds: 30` | Cierre ordenado de contenedores |
+
+### Edge Node Store-and-Forward (100% Offline)
+
+Nodo edge (`edge-api`) que opera sin dependencias externas, cola local en SQLite WAL y sincronización asíncrona con el centro:
+
+| Característica | Implementación |
+|---|---|
+| **Base de datos local** | SQLite WAL, tabla `queue_local` |
+| **Endpoint** | `POST /ingest` → 202 Accepted, encola localmente |
+| **Sincronización** | `SyncTask` cada 10s, batch de 10, backoff exponencial |
+| **source_node_id** | Propaga end-to-end hasta PostgreSQL |
+| **Idempotencia** | Edge: `ON CONFLICT DO UPDATE`; Centro: `ON CONFLICT DO NOTHING` |
+| **Cero dependencias externas** | Solo SQLite + FastAPI + httpx |
+
+### Tests E2E Nivel 5 (todos ✅)
+
+| Test | Qué verifica |
+|---|---|
+| `test_level5_step1.py` | LLM-as-a-Judge: normal score>=4, envenenada score<=2, trace_id válido |
+| `test_keda_scaling.py` | KEDA: burst 50 transacciones, scale-up/scale-down, XPENDING=0 |
+| `test_graceful_shutdown.py` | 5 mensajes, docker stop -t 30, 5/5 filas en PG y llm_evaluations |
+| `test_edge_deployment.py` | Centro caído → 10 pending; restaurado → 10 synced / 0 pending |
+
+---
 ---
 
 ## Tech Stack
@@ -245,7 +298,9 @@ Datosources provisionados: Prometheus (http://prometheus:9090) y Jaeger (http://
 | **Persistence (Read)** | PostgreSQL 15 (`logisense_qry`) | Query database; denormalized aggregates for dashboards. |
 | **AI / LLM** | OpenRouter (`qwen-2.5-72b-instruct`) | Optional anomaly insights; deterministic rule is the source of truth. |
 | **Visualization** | Streamlit, Metabase | Read-only operational dashboard and BI exploration. |
-| **Orchestration** | Docker Compose (12+ services) | Local development and single-node deployment. |
+| **Orchestration** | Docker Compose (15+ services) | Local development and single-node deployment. |
+| **Edge / Platform** | SQLite WAL, FastAPI, httpx | Edge node store-and-forward, cero dependencias externas. |
+| **Cluster / Autoscaling** | K3s, KEDA, kubectl, helm | Clúster ligero, auto-scaling por pending entries de Redis Streams. |
 | **Observability** | OpenTelemetry, Jaeger, Prometheus, Grafana | Distributed tracing, GenAI metrics, MLOps dashboard. |
 
 ---
@@ -321,6 +376,10 @@ logisense/
 │   ├── test_e2e_level3_step2.py
 │   ├── test_e2e_level3_step3.py
 │   ├── test_frontend_observability_e2e.py
+│   ├── test_level5_step1.py
+│   ├── test_edge_deployment.py
+│   ├── test_graceful_shutdown.py
+│   ├── test_keda_scaling.py
 │   ├── test_observability_e2e.py
 │   └── validate_e2e.py
 ├── services/
@@ -362,11 +421,43 @@ logisense/
     │   ├── Dockerfile
     │   ├── agent-action.py
     │   └── requirements.txt
-    └── agent-remediator/
+    ├── agent-router/
+    │   ├── .dockerignore
+    │   ├── Dockerfile
+    │   ├── agent-router.py
+    │   ├── requirements.txt
+    │   └── telemetry.py
+    ├── agent-analyst/
+        │   ├── .dockerignore
+        │   ├── Dockerfile
+        │   ├── agent-analyst.py
+        │   ├── requirements.txt
+        │   └── telemetry.py
+    ├── agent-action/
+        │   ├── .dockerignore
+        │   ├── Dockerfile
+        │   ├── agent-action.py
+        │   ├── requirements.txt
+        │   └── telemetry.py
+    ├── agent-remediator/
+        │   ├── .dockerignore
+        │   ├── Dockerfile
+        │   ├── agent-remediator.py
+        │   ├── requirements.txt
+        │   └── telemetry.py
+    ├── agent-evaluator/
+        │   ├── .dockerignore
+        │   ├── Dockerfile
+        │   ├── agent-evaluator.py
+        │   ├── requirements.txt
+        │   └── telemetry.py
+    └── edge-api/
         ├── .dockerignore
         ├── Dockerfile
-        ├── agent-remediator.py
-        └── requirements.txt
+        ├── db.py
+        ├── main.py
+        ├── requirements.txt
+        └── sync.py
 ```
 
 ---
