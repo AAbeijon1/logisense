@@ -1,0 +1,26 @@
+# ---------------------------------------------------------------------------
+# Agent Evaluator — ScaledObject KEDA (auto-scaling por pending entries de
+# transactions:eval / consumer group eval_group)
+# ---------------------------------------------------------------------------
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: agent-evaluator-scaledobject
+  namespace: logisense
+  labels:
+    app: agent-evaluator
+spec:
+  scaleTargetRef:
+    name: agent-evaluator
+    kind: Deployment
+  minReplicaCount: 1
+  maxReplicaCount: 5
+  cooldownPeriod: 300
+  pollingInterval: 10
+  triggers:
+    - type: redis-streams
+      metadata:
+        address: redis://redis:6379
+        streamName: transactions:eval
+        consumerGroup: eval_group
+        pendingEntriesThreshold: "5"

@@ -1,0 +1,57 @@
+# ---------------------------------------------------------------------------
+# API de ingesta FastAPI — K3s
+# ---------------------------------------------------------------------------
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fastapi-ingest
+  namespace: logisense
+  labels:
+    app: fastapi-ingest
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: fastapi-ingest
+  template:
+    metadata:
+      labels:
+        app: fastapi-ingest
+    spec:
+      containers:
+        - name: fastapi-ingest
+          image: logisense-fastapi-ingest:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: REDIS_URL
+              value: "redis://redis:6379/0"
+            - name: TRANSACTIONS_STREAM
+              value: "transactions:raw"
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: "http://otel-collector:4317"
+            - name: LOG_LEVEL
+              value: "INFO"
+          ports:
+            - containerPort: 8000
+          resources:
+            requests:
+              memory: "128Mi"
+              cpu: "100m"
+            limits:
+              memory: "256Mi"
+              cpu: "500m"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: fastapi-ingest
+  namespace: logisense
+  labels:
+    app: fastapi-ingest
+spec:
+  selector:
+    app: fastapi-ingest
+  ports:
+    - port: 8000
+      targetPort: 8000
+  type: ClusterIP

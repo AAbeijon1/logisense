@@ -1,0 +1,32 @@
+# ---------------------------------------------------------------------------
+# Agent Analyst — ScaledObject KEDA (auto-scaling por pending entries de
+# Redis Streams Consumer Group)
+#
+# Nota: la consigna solicita streamName=transactions:main y
+# consumerGroup=analyst_group. En el proyecto real el agent-analyst consume
+# de transactions:enrichment con grupo analyst-group; ajusta streamName al
+# stream de entrada real si es distinto.
+# ---------------------------------------------------------------------------
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: agent-analyst-scaledobject
+  namespace: logisense
+  labels:
+    app: agent-analyst
+spec:
+  scaleTargetRef:
+    name: agent-analyst
+    kind: Deployment
+  minReplicaCount: 1
+  maxReplicaCount: 5
+  # Período de enfriamiento antes de escalar hacia abajo (5 minutos).
+  cooldownPeriod: 300
+  pollingInterval: 10
+  triggers:
+    - type: redis-streams
+      metadata:
+        address: redis://redis:6379
+        streamName: transactions:main
+        consumerGroup: analyst_group
+        pendingEntriesThreshold: "5"

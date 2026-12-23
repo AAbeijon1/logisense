@@ -1,0 +1,61 @@
+# ---------------------------------------------------------------------------
+# Agent Evaluator (LLM-as-a-Judge) — Deployment con graceful shutdown
+# ---------------------------------------------------------------------------
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agent-evaluator
+  namespace: logisense
+  labels:
+    app: agent-evaluator
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: agent-evaluator
+  template:
+    metadata:
+      labels:
+        app: agent-evaluator
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: agent-evaluator
+          image: logisense-agent-evaluator:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: REDIS_URL
+              value: "redis://redis:6379/0"
+            - name: EVAL_STREAM
+              value: "transactions:eval"
+            - name: EVAL_CONSUMER_GROUP
+              value: "eval_group"
+            - name: EVAL_CONSUMER_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: STREAM_BLOCK_MS
+              value: "5000"
+            - name: OLLAMA_URL
+              value: "http://ollama:11434"
+            - name: OLLAMA_MODEL
+              value: "llama3:8b"
+            - name: CMD_DB_URL
+              value: "postgresql://logisense:secret@postgres-cmd:5432/logisense_cmd"
+            - name: LOG_LEVEL
+              value: "INFO"
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: "http://otel-collector:4317"
+            - name: JUDGE_TIMEOUT_S
+              value: "120"
+          resources:
+            requests:
+              memory: "256Mi"
+              cpu: "100m"
+            limits:
+              memory: "512Mi"
+              cpu: "1000m"
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep 5"]

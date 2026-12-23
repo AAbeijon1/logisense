@@ -1,0 +1,67 @@
+# ---------------------------------------------------------------------------
+# Agent Analyst — Deployment con graceful shutdown (SIGTERM → XACK antes de salir)
+# ---------------------------------------------------------------------------
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agent-analyst
+  namespace: logisense
+  labels:
+    app: agent-analyst
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: agent-analyst
+  template:
+    metadata:
+      labels:
+        app: agent-analyst
+    spec:
+      # Tiempo de gracia para que el consumidor termine el mensaje en curso
+      # y ejecute XACK antes de que K8s envíe SIGKILL.
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: agent-analyst
+          image: logisense-agent-analyst:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: REDIS_URL
+              value: "redis://redis:6379/0"
+            - name: ENRICHMENT_STREAM
+              value: "transactions:enrichment"
+            - name: ACTION_STREAM
+              value: "transactions:action"
+            - name: EVAL_STREAM
+              value: "transactions:eval"
+            - name: ANALYST_CONSUMER_GROUP
+              value: "analyst-group"
+            - name: ANALYST_CONSUMER_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: STREAM_BLOCK_MS
+              value: "5000"
+            - name: OLLAMA_URL
+              value: "http://ollama:11434"
+            - name: OLLAMA_MODEL
+              value: "llama3:8b"
+            - name: OPENROUTER_API_KEY
+              value: ""
+            - name: LOG_LEVEL
+              value: "INFO"
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: "http://otel-collector:4317"
+          resources:
+            requests:
+              memory: "256Mi"
+              cpu: "100m"
+            limits:
+              memory: "512Mi"
+              cpu: "1000m"
+          lifecycle:
+            # preStop opcional: da un margen extra para que el signal handler
+            # de Python termine el mensaje en curso y haga XACK.
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep 5"]

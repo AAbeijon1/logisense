@@ -1,0 +1,98 @@
+# ---------------------------------------------------------------------------
+# PostgreSQL (lado COMANDO: logisense_cmd) — K3s
+# ---------------------------------------------------------------------------
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres-cmd
+  namespace: logisense
+  labels:
+    app: postgres-cmd
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres-cmd
+  template:
+    metadata:
+      labels:
+        app: postgres-cmd
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:15-alpine
+          env:
+            - name: POSTGRES_USER
+              value: logisense
+            - name: POSTGRES_PASSWORD
+              value: secret
+            - name: POSTGRES_DB
+              value: logisense_cmd
+          ports:
+            - containerPort: 5432
+          volumeMounts:
+            - name: init-sql
+              mountPath: /docker-entrypoint-initdb.d
+          resources:
+            requests:
+              memory: "256Mi"
+              cpu: "100m"
+            limits:
+              memory: "512Mi"
+              cpu: "1000m"
+      volumes:
+        - name: init-sql
+          configMap:
+            name: cmd-init-sql
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cmd-init-sql
+  namespace: logisense
+data:
+  10_init_cmd_db.sql: |
+    CREATE TABLE IF NOT EXISTS transactions (
+        id SERIAL PRIMARY KEY,
+        transaction_id UUID NOT NULL UNIQUE,
+        store_id VARCHAR(64) NOT NULL,
+        product_id VARCHAR(64) NOT NULL,
+        quantity INTEGER NOT NULL CHECK (quantity > 0),
+        unit_price NUMERIC(12,2) NOT NULL CHECK (unit_price > 0),
+        "timestamp" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        processed_at TIMESTAMP DEFAULT NOW(),
+        anomaly_insight TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_transactions_store_product_ts
+        ON transactions (store_id, product_id, "timestamp" DESC);
+  20_alter_cmd_db.sql: |
+    ALTER TABLE transactions ADD COLUMN IF NOT EXISTS anomaly_insight TEXT;
+  30_alter_eval_db.sql: |
+    CREATE TABLE IF NOT EXISTS llm_evaluations (
+        id UUID NOT NULL PRIMARY KEY,
+        transaction_id UUID NOT NULL,
+        trace_id VARCHAR(64) NOT NULL,
+        score INTEGER NOT NULL CHECK (score >= 1 AND score <= 5),
+        reasoning TEXT,
+        suggested_correction TEXT,
+        evaluated_at TIMESTAMP NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_llm_evaluations_transaction_id
+        ON llm_evaluations (transaction_id);
+    CREATE INDEX IF NOT EXISTS idx_llm_evaluations_trace_id
+        ON llm_evaluations (trace_id);
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-cmd
+  namespace: logisense
+  labels:
+    app: postgres-cmd
+spec:
+  selector:
+    app: postgres-cmd
+  ports:
+    - port: 5432
+      targetPort: 5432
+  type: ClusterIP
