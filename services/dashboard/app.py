@@ -29,6 +29,9 @@ load_dotenv()
 QRY_DB_URL = os.getenv(
     "QRY_DB_URL", "postgresql://logisense:secret@postgres-qry:5432/logisense_qry"
 )
+CMD_DB_URL = os.getenv(
+    "CMD_DB_URL", "postgresql://logisense:secret@postgres-cmd:5432/logisense_cmd"
+)
 API_URL = os.getenv("API_URL", "http://fastapi-ingest:8000").rstrip("/")
 REDIS_URL = os.getenv("REDIS_URL", "redis://redis:6379/0")
 CB_HEALTH_KEY = "logisense:health:circuit_breaker"
@@ -145,6 +148,13 @@ st.markdown(
         }
         .ls-health-meta strong { display: block; color: #1f6feb; font-size: 0.9rem; }
         .ls-health-meta span { color: #5b6475; }
+        @import url('https://fonts.googleapis.com/css2?family=Lato:wght@400;700&display=swap');
+        html, body, [class*="st-"] {
+            font-family: 'Lato', sans-serif !important;
+        }
+        .stApp, .block-container {
+            font-family: 'Lato', sans-serif !important;
+        }
     </style>
     """,
     unsafe_allow_html=True,
@@ -268,6 +278,93 @@ def fetch_recent_degraded(limit: int = 3) -> list[dict[str, Any]]:
             conn.close()
     except Exception:
         return []
+
+
+def read_llm_evaluations(limit: int = 20) -> pd.DataFrame:
+    """Lee las últimas evaluaciones LLM-as-a-Judge desde postgres-cmd."""
+    try:
+        conn = psycopg2.connect(CMD_DB_URL, connect_timeout=3)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT transaction_id, score, reasoning,
+                           suggested_correction, evaluated_at
+                    FROM llm_evaluations
+                    ORDER BY evaluated_at DESC
+                    LIMIT %s
+                    """,
+                    (limit,),
+                )
+                rows = cur.fetchall()
+                columns = [desc[0] for desc in cur.description]
+                return pd.DataFrame(rows, columns=columns)
+        finally:
+            conn.close()
+    except Exception:
+        return pd.DataFrame(columns=[
+            "transaction_id", "score", "reasoning",
+            "suggested_correction", "evaluated_at"
+        ])
+
+
+def read_llm_evaluations_stats() -> tuple[float, int]:
+    """Devuelve (score_promedio, total_evaluaciones) desde llm_evaluations."""
+    try:
+        conn = psycopg2.connect(CMD_DB_URL, connect_timeout=3)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT AVG(score)::numeric(10,2), COUNT(*)
+                    FROM llm_evaluations
+                    """
+                )
+                row = cur.fetchone()
+                return float(row[0] or 0.0), int(row[1] or 0)
+        finally:
+            conn.close()
+    except Exception:
+        return 0.0, 0
+
+
+def read_transactions_with_source(limit: int = 15) -> pd.DataFrame:
+    """Lee las últimas transacciones con source_node_id desde postgres-cmd."""
+    try:
+        conn = psycopg2.connect(CMD_DB_URL, connect_timeout=3)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT transaction_id, store_id, product_id, quantity,
+                           unit_price, "timestamp", source_node_id,
+                           processed_at
+                    FROM transactions
+                    ORDER BY "timestamp" DESC
+                    LIMIT %s
+                    """,
+                    (limit,),
+                )
+                rows = cur.fetchall()
+                columns = [desc[0] for desc in cur.description]
+                return pd.DataFrame(rows, columns=columns)
+        finally:
+            conn.close()
+    except Exception:
+        return pd.DataFrame(columns=[
+            "transaction_id", "store_id", "product_id", "quantity",
+            "unit_price", "timestamp", "source_node_id", "processed_at"
+        ])
+
+
+def source_node_label(source_node_id: Any) -> str:
+    """Mapea source_node_id a una etiqueta legible en español."""
+    if source_node_id is None or str(source_node_id).strip() == "":
+        return "🏢 Central"
+    sid = str(source_node_id).strip().lower()
+    if sid == "central":
+        return "🏢 Central"
+    return f"📡 Edge: {source_node_id}"
 
 
 def anomaly_mask(df: pd.DataFrame) -> pd.Series:
@@ -523,7 +620,7 @@ if "created_count" not in st.session_state:
 if "last_tx_feedback" not in st.session_state:
     st.session_state.last_tx_feedback = None
 
-tab_create, tab_live, tab_analytics, tab_anomalies, tab_resilience, tab_level3 = st.tabs(
+tab_create, tab_live, tab_analytics, tab_anomalies, tab_resilience, tab_level3, tab_governance, tab_traceability = st.tabs(
     [
         "Crear Transacción",
         "Transacciones en Vivo",
@@ -531,6 +628,8 @@ tab_create, tab_live, tab_analytics, tab_anomalies, tab_resilience, tab_level3 =
         "Análisis de Anomalías",
         "🛡️ Centro de Resiliencia",
         "📊 Operaciones Nivel 3",
+        "🛡️ Gobernanza de IA",
+        "🌐 Trazabilidad Híbrida",
     ]
 )
 
@@ -1076,8 +1175,272 @@ def render_resilience_tab() -> None:
     )
 
 
+# -----------------------------------------------------------------------------
+# TAB 7 - Gobernanza de IA (LLM-as-a-Judge) - Nivel 5, Paso 1
+# -----------------------------------------------------------------------------
+@st.fragment(run_every=5)
+def render_governance_tab() -> None:
+    now = datetime.now(timezone.utc).strftime("%H:%M:%S")
+    st.markdown(
+        f"<div class='ls-note'>🔄 Tabla actualizada cada 5 s · Última lectura: {now} UTC</div>",
+        unsafe_allow_html=True,
+    )
+    st.write("")
+
+    st.subheader("🛡️ Gobernanza de IA — LLM-as-a-Judge (Nivel 5, Paso 1)")
+    st.caption(
+        "Auditoría asíncrona de la calidad de las respuestas del agent-analyst "
+        "usando Ollama local (llama3:8b, costo cero). El Juez puntúa de 1 a 5 "
+        "y sugiere correcciones cuando la respuesta es incorrecta o incompleta."
+    )
+
+    # -------------------------------------------------------------------------
+    # KPIs
+    # -------------------------------------------------------------------------
+    avg_score, total_evals = read_llm_evaluations_stats()
+
+    col_k1, col_k2, col_k3 = st.columns(3)
+    col_k1.metric("Evaluaciones Totales", f"{total_evals:,}")
+    col_k2.metric("Score Promedio", f"{avg_score:.2f}" if avg_score else "—")
+    col_k3.metric(
+        "Estado del Juez",
+        "🟢 Activo (Ollama local)" if total_evals > 0 else "⚪ Sin datos",
+        help="El Juez evalúa respuestas del agent-analyst de forma asíncrona",
+    )
+
+    st.markdown(
+        f"<div class='ls-note' style='margin-top: 10px;'>🔄 Auto-refresh cada 5 s · "
+        f"Última actualización: {now} UTC · Fuente: tabla llm_evaluations (postgres-cmd)</div>",
+        unsafe_allow_html=True,
+    )
+    st.write("")
+
+    # -------------------------------------------------------------------------
+    # Gráfico de barras: distribución por score
+    # -------------------------------------------------------------------------
+    st.markdown("### 📊 Distribución de Puntuaciones (Score 1-5)")
+    df_evals = read_llm_evaluations(limit=200)
+
+    if df_evals.empty:
+        st.info("No hay evaluaciones registradas aún. Las evaluaciones aparecen "
+                "cuando el agent-evaluator procesa eventos de transactions:eval.")
+    else:
+        score_counts = (
+            df_evals["score"]
+            .value_counts()
+            .reindex([1, 2, 3, 4, 5], fill_value=0)
+            .reset_index()
+            .rename(columns={"index": "score", "score": "cantidad"})
+            .sort_values("score")
+        )
+        score_counts["score_label"] = score_counts["score"].map(
+            lambda s: f"{s} {'🔴' if s <= 2 else '🟡' if s == 3 else '🟢'}"
+        )
+
+        fig_scores = px.bar(
+            score_counts,
+            x="score_label",
+            y="cantidad",
+            text="cantidad",
+            title="Cantidad de evaluaciones por puntaje",
+            color="score_label",
+            color_discrete_map={
+                "1 🔴": "#e74c3c",
+                "2 🔴": "#e74c3c",
+                "3 🟡": "#f1c40f",
+                "4 🟢": "#2ecc71",
+                "5 🟢": "#27ae60",
+            },
+        )
+        fig_scores.update_traces(textposition="outside", cliponaxis=False)
+        fig_scores.update_layout(
+            plot_bgcolor="white",
+            paper_bgcolor="white",
+            margin=dict(l=10, r=10, t=55, b=10),
+            xaxis_title="Puntuación del Juez",
+            yaxis_title="Cantidad de evaluaciones",
+            showlegend=False,
+            yaxis=dict(gridcolor="#eef1f6"),
+        )
+        st.plotly_chart(fig_scores, use_container_width=True)
+
+    # -------------------------------------------------------------------------
+    # Tabla de auditoría
+    # -------------------------------------------------------------------------
+    st.markdown("### 📋 Tabla de Auditoría — Últimas 20 Evaluaciones")
+    df_recent = read_llm_evaluations(limit=20)
+
+    if df_recent.empty:
+        st.info("No hay evaluaciones para mostrar.")
+    else:
+        view = df_recent.copy()
+        view["transaction_id"] = view["transaction_id"].astype(str).str[:8]
+        view["evaluated_at"] = (
+            pd.to_datetime(view["evaluated_at"], utc=True)
+            .dt.strftime("%Y-%m-%d %H:%M:%S UTC")
+        )
+        view = view.rename(columns={
+            "transaction_id": "Transacción (ID corto)",
+            "score": "Score",
+            "reasoning": "Razonamiento",
+            "suggested_correction": "Corrección Sugerida",
+            "evaluated_at": "Evaluado en",
+        })
+
+        def _score_emoji(val: int) -> str:
+            if val <= 2:
+                return "🔴"
+            if val == 3:
+                return "🟡"
+            return "🟢"
+
+        view["Score con Emoji"] = view["Score"].apply(
+            lambda s: f"{_score_emoji(int(s))} {int(s)}"
+        )
+
+        view_final = view[
+            ["Transacción (ID corto)", "Score con Emoji", "Razonamiento",
+             "Corrección Sugerida", "Evaluado en"]
+        ]
+
+        st.dataframe(
+            view_final,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "Razonamiento": st.column_config.TextColumn(
+                    "Razonamiento", width="medium"
+                ),
+                "Corrección Sugerida": st.column_config.TextColumn(
+                    "Corrección Sugerida", width="medium"
+                ),
+            },
+        )
+
+        st.caption(
+            "🔴 Score 1-2: respuesta incorrecta o alucinada · "
+            "🟡 Score 3: respuesta parcial o genérica · "
+            "🟢 Score 4-5: respuesta correcta y útil"
+        )
+
+
+# -----------------------------------------------------------------------------
+# TAB 8 - Trazabilidad Híbrida (Edge Deployment) - Nivel 5, Paso 3
+# -----------------------------------------------------------------------------
+@st.fragment(run_every=5)
+def render_traceability_tab() -> None:
+    now = datetime.now(timezone.utc).strftime("%H:%M:%S")
+    st.markdown(
+        f"<div class='ls-note'>🔄 Tabla actualizada cada 5 s · Última lectura: {now} UTC</div>",
+        unsafe_allow_html=True,
+    )
+    st.write("")
+
+    st.subheader("🌐 Trazabilidad Híbrida — Edge Deployment (Nivel 5, Paso 3)")
+    st.caption(
+        "Transacciones originadas en nodos edge (offline-first con SQLite WAL) "
+        "sincronizadas asíncronamente con el centro. Se muestra el origen de "
+        "cada transacción y su propagación de trazabilidad (trace_id)."
+    )
+
+    df = read_transactions_with_source(limit=15)
+
+    if df.empty:
+        st.info("No hay transacciones registradas aún.")
+        return
+
+    # -------------------------------------------------------------------------
+    # Gráfico circular: desglose por source_node_id
+    # -------------------------------------------------------------------------
+    st.markdown("### 📊 Desglose de Transacciones por Origen")
+
+    df_copy = df.copy()
+    df_copy["origen"] = df_copy["source_node_id"].apply(source_node_label)
+
+    origin_counts = (
+        df_copy.groupby("origen", as_index=False)
+        .size()
+        .rename(columns={"size": "cantidad"})
+        .sort_values("cantidad", ascending=False)
+    )
+
+    total = origin_counts["cantidad"].sum()
+    origin_counts["porcentaje"] = (
+        origin_counts["cantidad"] / total * 100.0
+    ).round(1)
+
+    col_pie, col_meta = st.columns([1.6, 1])
+
+    with col_pie:
+        fig_pie = px.pie(
+            origin_counts,
+            names="origen",
+            values="cantidad",
+            title="Transacciones por Nodo Origen",
+            color_discrete_sequence=["#1f6feb", "#2ecc71", "#e74c3c", "#f1c40f"],
+            hole=0.42,
+        )
+        fig_pie.update_traces(textinfo="label+percent")
+        fig_pie.update_layout(
+            paper_bgcolor="white",
+            margin=dict(l=10, r=10, t=60, b=10),
+            legend_title_text="Origen",
+        )
+        st.plotly_chart(fig_pie, use_container_width=True)
+
+    with col_meta:
+        central_count = int(
+            origin_counts.loc[origin_counts["origen"].str.contains("Central"), "cantidad"].sum()
+            if not origin_counts.empty else 0
+        )
+        edge_count = int(origin_counts["cantidad"].sum()) - central_count
+        st.metric("Transacciones Central", f"{central_count:,}")
+        st.metric("Transacciones Edge", f"{edge_count:,}")
+
+    # -------------------------------------------------------------------------
+    # Tabla de últimas 15 transacciones
+    # -------------------------------------------------------------------------
+    st.markdown("### 📋 Últimas 15 Transacciones con Trazabilidad")
+
+    view = df.copy()
+    view["transaction_id_short"] = view["transaction_id"].astype(str).str[:8]
+    view["trace_id_short"] = view["trace_id"].astype(str).str[:8]
+    view["origen"] = view["source_node_id"].apply(source_node_label)
+    view["timestamp"] = (
+        pd.to_datetime(view["timestamp"], utc=True)
+        .dt.strftime("%Y-%m-%d %H:%M:%S UTC")
+    )
+
+    view_final = view[
+        ["transaction_id_short", "origen", "trace_id_short", "timestamp"]
+    ].rename(columns={
+        "transaction_id_short": "ID Transacción",
+        "origen": "Origen",
+        "trace_id_short": "Trace ID (8 chars)",
+        "timestamp": "Fecha (UTC)",
+    })
+
+    st.dataframe(
+        view_final,
+        use_container_width=True,
+        hide_index=True,
+    )
+
+    st.caption(
+        "El trace_id se propaga desde el nodo edge hasta el centro y Jaeger "
+        "mediante el encabezado OpenTelemetry traceparent. Todas las transacciones "
+        "de edge llevan source_node_id='edge-plant-01'."
+    )
+
+
 with tab_resilience:
     render_resilience_tab()
 
 with tab_level3:
     render_level3_tab()
+
+with tab_governance:
+    render_governance_tab()
+
+with tab_traceability:
+    render_traceability_tab()
